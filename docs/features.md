@@ -138,6 +138,12 @@ Open **Outlier radar** in the dashboard (or call `POST /api/opportunities/scan`)
 
 Every opportunity shows transparent component scores (`Demand`, `Channel Fit`, `Freshness`, `Competition Gap`, and `Confidence`) alongside any unavailable signals—missing data is explicitly listed rather than invented, and simulated evidence is never persisted. Approving an opportunity requires explicit operator confirmation (`confirmed: true`), promotes it to the idea backlog with source provenance intact, and unlocks it for Autonomous Channel Operator planning.
 
+## News & updates
+
+Open **News & updates** in the dashboard (or call `GET /api/news`). The agent reads public RSS/Atom feeds—by default Google AI, Google DeepMind, Hugging Face, TechCrunch AI, The Verge AI, Ars Technica, MIT Technology Review, Hacker News, ScienceDaily, and NASA—and lists dated headlines from the last `NEWS_MAX_AGE_DAYS` (default 7). Headlines covered by several publishers are grouped and ranked higher; topics too similar to your past videos are hidden. Click **Create video from this** to open the generator with the article's URL ingested, so the script and Evidence Desk cite the real article.
+
+Fresh headlines also flow into the Outlier radar scan (source `news`) and into Autonomous Channel Operator planning. Replace the defaults with `NEWS_FEEDS` (comma-separated URLs) or turn the feature off with `NEWS_FEEDS_ENABLED=false`. Feeds and article links must be public `http(s)` URLs; private-network addresses are rejected. Results are cached for `NEWS_CACHE_MINUTES` (default 30); **Refresh** forces a new fetch.
+
 ## Localization & Dubbing Studio
 
 Inside **Content review**, open **Localization & Dubbing Studio** to translate an approved or drafted production into 10 target languages (Spanish, Hindi, Portuguese, French, German, Arabic, Japanese, Korean, Indonesian, Italian) without mutating the source-language production.

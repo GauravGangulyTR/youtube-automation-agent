@@ -13,6 +13,12 @@ It spots outlier topics, ingests URLs or GitHub repos, writes scripts, generates
 
 ### Latest Patch Notes
 
+- **Fresh News, Own-Voice Narration & Free-Tier Friendliness**
+  - Added a **News & updates** dashboard view and `GET /api/news`: dated topics from public AI/tech/science RSS/Atom feeds (`NEWS_FEEDS`), scored for freshness and cross-publisher coverage, deduped against your past videos, and fed into the Opportunity Radar and autonomous planning with real source URLs. "Create video from this" runs the existing URL ingest.
+  - Added own-voice narration through a local [Chatterbox-TTS-Server](https://github.com/devnen/Chatterbox-TTS-Server) (`LOCAL_TTS_VOICE`, `LOCAL_TTS_VOICE_FILE`, `LOCAL_TTS_SEED`), with long scripts split into chunks and joined automatically.
+  - Gemini/OpenAI-compatible text calls now retry HTTP 429 rate limits with backoff; optional Gemini Google Search grounding (`GEMINI_SEARCH_GROUNDING`, paid keys) falls back cleanly. Stock photos replace AI images when image generation fails.
+  - Ollama now defaults to `qwen3:8b`, which fits 6–8 GB GPUs. New [Windows local setup guide](docs/windows-local-setup.md), including a no-admin install path.
+
 - **Kinetic Captions, Ken Burns Motion, Stock B-Roll & Auto-Ducked Music**
   - Added animated word-by-word `.ass` captions (`kinetic-pop`, `karaoke-bold`, `clean-bottom`, `classic-srt`) with active-word highlighting for Shorts and videos, paired with standard `.srt` tracks.
   - Upgraded free local video rendering with FFmpeg `zoompan` Ken Burns motion and varied `xfade` transitions (`VIDEO_MOTION_EFFECT=kenburns`).
@@ -73,7 +79,7 @@ Opens `http://localhost:3456` on an isolated temporary sandbox database so you c
 
 ### Option B: Generate real MP4s locally (Step 1 — no Google Cloud Console required)
 
-You only need **Node.js 18.17+** and **any one text provider**—including **100% free local Ollama** (`OLLAMA_MODEL=llama3.3`) or free-tier **Google Gemini** (`GEMINI_API_KEY`):
+You only need **Node.js 18.17+** and **any one text provider**—including **100% free local Ollama** (`OLLAMA_MODEL=qwen3:8b`) or free-tier **Google Gemini** (`GEMINI_API_KEY`):
 
 ```bash
 git clone https://github.com/darkzOGx/youtube-automation-agent.git
@@ -172,7 +178,7 @@ Each item links to its walkthrough in the [feature guide](docs/features.md).
 
 One key—or **zero keys** with Ollama + Kokoro/Edge-TTS—gets you started. Pick a text provider in `npm run walkthrough` or `.env`:
 
-- **Text:** Google Gemini (Gemini 4 Hydrogen, 4 Neon, 4 Carbon, 3.8 Flash), OpenAI (GPT-6.2 Sol, 6.2 Astra, 6.1 Terra, 6 Luna), OpenRouter (400+ models, including Anthropic Claude Fable 5.2 and Sonnet 5.5), Kimi (K3.1 Pro, K3), MiMo (V2.6 Pro, V2.6 Flash), GLM (GLM-5.3, 5.3 Flash, 5.3 Prime), DeepSeek (V4.1 Flash, V4 Pro), MiniMax (M3.1 Flash, M3), **Ollama** (`llama3.3`, `qwen2.5:14b`, `gemma3`, 100% local), or **LM Studio / vLLM** (`LOCAL_LLM_BASE_URL`).
+- **Text:** Google Gemini (Gemini 4 Hydrogen, 4 Neon, 4 Carbon, 3.8 Flash), OpenAI (GPT-6.2 Sol, 6.2 Astra, 6.1 Terra, 6 Luna), OpenRouter (400+ models, including Anthropic Claude Fable 5.2 and Sonnet 5.5), Kimi (K3.1 Pro, K3), MiMo (V2.6 Pro, V2.6 Flash), GLM (GLM-5.3, 5.3 Flash, 5.3 Prime), DeepSeek (V4.1 Flash, V4 Pro), MiniMax (M3.1 Flash, M3), **Ollama** (`qwen3:8b`, `gemma3:4b`, `llama3.1:8b`, 100% local), or **LM Studio / vLLM** (`LOCAL_LLM_BASE_URL`).
 - **Narration:** ElevenLabs (Eleven v4), OpenAI (`gpt-4o-mini-tts`), Gemini (`gemini-3.8-flash-tts`), **Kokoro / Local OpenAI-compatible TTS** (`KOKORO_TTS_URL`), **Edge-TTS** (`EDGE_TTS_VOICE`), or **Piper** (`PIPER_MODEL_PATH`). A video without working narration can't be approved.
 - **Images & Stock B-Roll:** OpenAI (GPT Image 2.6 Flare/Sunburst), Gemini (Gemini 3.1 Flash Image / Nano Banana 2), or free **Pexels / Pixabay** stock B-roll (`PEXELS_API_KEY` / `PIXABAY_API_KEY`).
 - **Video:** Free local Ken Burns motion video by default. Choose ByteDance Seedance 2.5, MiniMax H3, Google Gemini Omni 1.2 Flash, Kuaishou Kling 4.0, or Alibaba Wan 3.0 for generated clips with a paid-seconds cap; if a provider fails, the video falls back cleanly.
@@ -203,6 +209,7 @@ Details are in the [feature guide](docs/features.md#automation-schedule).
 
 ## Docs
 
+- [Windows local setup](docs/windows-local-setup.md): step-by-step for a Windows laptop (no admin rights needed) with Gemini, your own cloned voice, Pexels, and Ollama.
 - [Feature guide](docs/features.md): a walkthrough of every studio and gate.
 - [AI providers](docs/providers.md): text, narration, image, and video providers with keys and limits.
 - [API reference](docs/api.md): every HTTP route the dashboard server exposes, for example `POST /generate` with `x-api-key`.

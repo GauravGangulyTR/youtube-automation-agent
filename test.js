@@ -8,6 +8,9 @@ const path = require('path');
 const { ProductionReadinessService } = require('./utils/production-readiness-service');
 const { normalizeTags, validateYouTubeMetadata } = require('./utils/youtube-metadata-validator');
 
+// Keep the suite offline: the real news service is never fetched in tests.
+process.env.NEWS_FEEDS_ENABLED = 'false';
+
 class SystemTest {
   constructor() {
     this.logger = new Logger('SystemTest');
@@ -71,6 +74,7 @@ class SystemTest {
       { name: 'Kinetic Captions, Ken Burns & Auto-Ducked BGM', test: () => this.testKineticCaptionsAndMotion() },
       { name: 'Stock B-Roll & Channel Recipes', test: () => this.testStockBRollAndRecipes() },
       { name: 'Local LLM (Ollama/LM Studio) & Local TTS', test: () => this.testLocalStackProviders() },
+      { name: 'News Feeds, Rate Limits, Grounding & Own-Voice TTS', test: () => this.testNewsAndFreeTierStack() },
       { name: 'URL/GitHub Ingest & Multi-Platform Export Pack', test: () => this.testSourceIngestAndExportPack() },
       { name: 'MCP Server Protocol & Tools', test: () => this.testMCPServer() },
       { name: 'Content Opportunity Radar (Outlier Finder)', test: () => this.testOpportunityRadar() },
@@ -4090,6 +4094,162 @@ class SystemTest {
     const generator = new AIVideoGenerator({ localTts: { baseURL: 'http://127.0.0.1:8880/v1', voice: 'af_heart', model: 'kokoro' } });
     if (generator.localTtsUrl !== 'http://127.0.0.1:8880/v1' || generator.localTtsModel !== 'kokoro') {
       throw new Error('AIVideoGenerator did not capture local Kokoro TTS configuration');
+    }
+  }
+
+  async testNewsAndFreeTierStack() {
+    const assert = require('assert');
+    const { NewsFeedService, parseFeed } = require('./utils/news-feed-service');
+    const { OpportunityRadarService } = require('./utils/opportunity-radar-service');
+    const { AITextService, isRateLimitError, rateLimitDelayMs } = require('./utils/ai-text-service');
+    const { AIVideoGenerator } = require('./utils/ai-video-generator');
+
+    const now = Date.parse('2026-12-01T12:00:00Z');
+    const hoursAgo = hours => new Date(now - hours * 3600000).toUTCString();
+    const rss = `<?xml version="1.0"?><rss><channel><title>Tech Daily</title>
+      <item><title><![CDATA[OpenWidget releases Gemma &amp; Qwen benchmark]]></title><link>https://techdaily.example/benchmark</link><description>&lt;p&gt;Results&lt;/p&gt;</description><pubDate>${hoursAgo(2)}</pubDate></item>
+      <item><title>Old story about telescopes</title><link>https://techdaily.example/old</link><pubDate>${hoursAgo(24 * 30)}</pubDate></item>
+      <item><title>Internal link</title><link>http://127.0.0.1/admin</link><pubDate>${hoursAgo(1)}</pubDate></item>
+      <item><title>Quantum battery breakthrough announced</title><link>https://techdaily.example/quantum</link><pubDate>${hoursAgo(5)}</pubDate></item>
+    </channel></rss>`;
+    const atom = `<feed xmlns="http://www.w3.org/2005/Atom"><title>Lab Blog</title>
+      <entry><title>OpenWidget Gemma Qwen benchmark releases</title><link rel="alternate" href="https://lab.example/post"/><updated>${new Date(now - 3600000).toISOString()}</updated><summary>Same story</summary></entry>
+    </feed>`;
+
+    const parsedAtom = parseFeed(atom, 'https://lab.example/feed');
+    assert.strictEqual(parsedAtom.publisher, 'Lab Blog');
+    assert.strictEqual(parsedAtom.items[0].url, 'https://lab.example/post');
+    const parsedRss = parseFeed(rss, 'https://techdaily.example/rss');
+    assert.strictEqual(parsedRss.items[0].title, 'OpenWidget releases Gemma & Qwen benchmark');
+    assert.strictEqual(parsedRss.items[0].summary, 'Results');
+
+    const pages = { 'https://techdaily.example/rss': rss, 'https://lab.example/feed': atom };
+    const fetched = [];
+    const news = new NewsFeedService({
+      feeds: ['https://techdaily.example/rss', 'https://lab.example/feed', 'http://10.0.0.5/feed'],
+      enabled: true,
+      now: () => now,
+      fetchImpl: async url => {
+        fetched.push(url);
+        return { ok: true, status: 200, url, text: async () => pages[url] };
+      }
+    });
+    const result = await news.getCandidates({ recentTopics: ['Quantum battery breakthrough explained'] });
+    assert(!fetched.some(url => url.includes('10.0.0.5')), 'private feed URL must not be fetched');
+    assert.strictEqual(result.errors.length, 1, 'private feed should be reported as an error');
+    assert.strictEqual(result.skippedAsCovered, 1, 'story already covered must be skipped');
+    assert.strictEqual(result.candidates.length, 1, `expected only the fresh clustered story, got ${result.candidates.map(c => c.title).join(' | ')}`);
+    const [lead] = result.candidates;
+    assert.strictEqual(lead.coverageCount, 2, 'two publishers covered the benchmark story');
+    assert.strictEqual(lead.sources.length, 2);
+    assert(lead.score > lead.freshness && lead.freshness > 90, 'fresh, widely covered story should score high');
+    assert(!result.candidates.some(c => c.url.includes('127.0.0.1')), 'private item URL must be dropped');
+
+    const cachedFetches = fetched.length;
+    const cached = await news.getCandidates();
+    assert(cached.cached && fetched.length === cachedFetches, 'second call should use the cache');
+    const disabled = await new NewsFeedService({ enabled: false }).getCandidates();
+    assert.strictEqual(disabled.enabled, false);
+
+    const radar = new OpportunityRadarService(null, null, { newsFeeds: { enabled: true, getCandidates: async () => result } });
+    const scan = await radar.scanNews({ recentTopics: [] });
+    assert.strictEqual(scan.opportunities.length, 1);
+    const opportunity = scan.opportunities[0];
+    assert.strictEqual(opportunity.sourceType, 'news');
+    assert.strictEqual(opportunity.sourceUrl, 'https://lab.example/post');
+    assert(opportunity.provenance.every(item => item.sourceType === 'article' && /^https:/.test(item.url)));
+    const radarDisabled = new OpportunityRadarService(null, null, { newsFeeds: { enabled: false } });
+    assert((await radarDisabled.scanNews()).skippedReason.includes('disabled'));
+
+    // 429 handling: retried with the server's delay; daily quota fails fast.
+    assert(isRateLimitError({ status: 429 }) && isRateLimitError(new Error('RESOURCE_EXHAUSTED')));
+    assert(!isRateLimitError(new Error('insufficient_quota: check billing')));
+    assert.strictEqual(rateLimitDelayMs(new Error('{"retryDelay":"17s"}')), 17000);
+    const service = new AITextService({});
+    const waits = [];
+    service.sleep = async ms => { waits.push(ms); };
+    let calls = 0;
+    const value = await service._withRateLimitRetry(async () => {
+      calls++;
+      if (calls < 3) throw Object.assign(new Error('Too Many Requests, retry in 2s'), { status: 429 });
+      return 'ok';
+    });
+    assert.strictEqual(value, 'ok');
+    assert.deepStrictEqual(waits, [2000, 2000]);
+    calls = 0;
+    await assert.rejects(service._withRateLimitRetry(async () => {
+      calls++;
+      throw Object.assign(new Error('Quota exceeded: GenerateRequestsPerDayPerProjectPerModel-FreeTier'), { status: 429 });
+    }));
+    assert.strictEqual(calls, 1, 'daily quota errors must not be retried');
+
+    // Grounding: tools are added when enabled and dropped when the key cannot use them.
+    const previousGrounding = process.env.GEMINI_SEARCH_GROUNDING;
+    process.env.GEMINI_SEARCH_GROUNDING = 'true';
+    try {
+      const requests = [];
+      const gemini = new AITextService({});
+      gemini.model = 'gemini-4-hydrogen';
+      gemini.gemini = {
+        models: {
+          generateContent: async request => {
+            requests.push(request);
+            if (request.config.tools) {
+              return {
+                text: 'grounded',
+                candidates: [{ groundingMetadata: { groundingChunks: [{ web: { uri: 'https://news.example/a', title: 'A' } }] } }]
+              };
+            }
+            return { text: 'plain' };
+          }
+        }
+      };
+      assert.strictEqual(await gemini.generateText('hi', { grounding: true }), 'grounded');
+      assert.deepStrictEqual(gemini.lastGrounding.sources, [{ url: 'https://news.example/a', title: 'A' }]);
+      assert.strictEqual(await gemini.generateText('hi'), 'plain');
+      assert.strictEqual(gemini.lastGrounding, null);
+
+      requests.length = 0;
+      gemini.gemini.models.generateContent = async request => {
+        requests.push(request);
+        if (request.config.tools) throw Object.assign(new Error('Search grounding is not supported on the free tier'), { status: 400 });
+        return { text: 'fallback' };
+      };
+      assert.strictEqual(await gemini.generateText('hi', { grounding: true }), 'fallback');
+      assert.strictEqual(requests.length, 2);
+      assert(!requests[1].config.tools, 'fallback request must not include tools');
+    } finally {
+      if (previousGrounding === undefined) delete process.env.GEMINI_SEARCH_GROUNDING;
+      else process.env.GEMINI_SEARCH_GROUNDING = previousGrounding;
+    }
+
+    // Own-voice local TTS: Chatterbox options, chunking, and endpoint shape.
+    const envKeys = ['LOCAL_TTS_SEED', 'LOCAL_TTS_SPEED', 'LOCAL_TTS_LANGUAGE'];
+    const savedEnv = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
+    try {
+      const generator = new AIVideoGenerator({ localTts: { baseURL: 'http://127.0.0.1:8004/v1', voice: 'my_voice.wav', model: 'chatterbox' } });
+      assert.deepStrictEqual(generator.localTtsEndpoints(), {
+        speech: 'http://127.0.0.1:8004/v1/audio/speech',
+        root: 'http://127.0.0.1:8004'
+      });
+      envKeys.forEach(key => delete process.env[key]);
+      assert.deepStrictEqual(Object.keys(generator.buildLocalTtsPayload('hi', 'my_voice.wav')).sort(), ['input', 'model', 'response_format', 'voice']);
+      Object.assign(process.env, { LOCAL_TTS_SEED: '42', LOCAL_TTS_SPEED: '0.95', LOCAL_TTS_LANGUAGE: 'en' });
+      const payload = generator.buildLocalTtsPayload('hi', 'my_voice.wav');
+      assert.strictEqual(payload.seed, 42);
+      assert.strictEqual(payload.speed, 0.95);
+      assert.strictEqual(payload.language, 'en');
+
+      const script = 'First sentence is here. Second one follows! Is this the third? ' + 'word '.repeat(80).trim() + '.';
+      const chunks = generator.splitTextForTTS(script, 60);
+      assert(chunks.length > 2 && chunks.every(chunk => chunk.length <= 60), 'chunks must respect the size limit');
+      assert.strictEqual(chunks.join(' ').replace(/\s+/g, ' '), script.replace(/\s+/g, ' '), 'chunking must not drop text');
+      assert.deepStrictEqual(generator.splitTextForTTS('Short.', 1500), ['Short.']);
+    } finally {
+      envKeys.forEach(key => {
+        if (savedEnv[key] === undefined) delete process.env[key];
+        else process.env[key] = savedEnv[key];
+      });
     }
   }
 

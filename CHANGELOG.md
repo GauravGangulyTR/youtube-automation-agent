@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Added a **News & updates** view and `GET /api/news`: dated topic candidates from public AI/tech/science RSS/Atom feeds (`NEWS_FEEDS`, `NEWS_FEEDS_ENABLED`, `NEWS_MAX_AGE_DAYS`, `NEWS_CACHE_MINUTES`), scored for freshness and cross-publisher coverage, deduplicated against content history, SSRF-checked, and fed into the Opportunity Radar (`news` source) and autonomous planning with source URLs
+- Text generation retries HTTP 429 rate limits with exponential backoff that honours the server's retry delay (`AI_RATE_LIMIT_MAX_RETRIES`, `AI_RATE_LIMIT_BASE_MS`); exhausted daily quotas fail fast
+- Optional Gemini Google Search grounding for planning and scripts (`GEMINI_SEARCH_GROUNDING`, billing-enabled keys only) with automatic fallback; grounded URLs are kept in `metadata.groundingSources`
+- Local OpenAI-compatible TTS now supports Chatterbox-TTS-Server voice cloning: `LOCAL_TTS_VOICE_FILE` upload, `LOCAL_TTS_SEED`, `LOCAL_TTS_SPEED`, `LOCAL_TTS_LANGUAGE`, sentence chunking (`LOCAL_TTS_CHUNK_CHARS`) joined with FFmpeg, and a longer `LOCAL_TTS_TIMEOUT_MS`
+- Stock photos (Pexels/Pixabay) replace placeholder slides when AI image generation fails; `VISUAL_SOURCE=stock` skips AI images
+- Ollama now defaults to `qwen3:8b` (fits 6–8 GB GPUs) with `gemma3:4b`, `llama3.1:8b`, `qwen3:14b`, `gemma3:12b`, and `llama3.3` selectable
+- Added [Windows local setup](docs/windows-local-setup.md), including a no-admin install path
+
 ## v2.12.0 — 2026-11-19
 
 - Refreshed provider defaults and selectors to the latest November 2026 models: Google Gemini 4 Hydrogen (default, free tier) plus Gemini 4 Neon and Carbon, OpenAI GPT-6.2 Sol (with GPT-6.2 Astra, GPT-6.1 Terra, and GPT-6 Luna), Anthropic Claude Fable 5.2 and Sonnet 5.5 via OpenRouter, Kimi K3.1 Pro, MiMo V2.6 (with ultraspeed), GLM-5.3 Prime/Flash, DeepSeek V4.1 Flash/V4 Pro, MiniMax M3.1 Flash, ElevenLabs Eleven v4 TTS, OpenAI GPT Image 2.6 Flare/Sunburst, Google Gemini Omni 1.2 Flash (up to 15s), Kling 4.0 (up to 30s), and Alibaba Wan 3.0 (`wan3.0-video`, up to 30s)
