@@ -200,37 +200,136 @@ class AIVideoGenerator {
     }
   }
 
-  async generateLocalOpenAITTS(text, outputPath) {
+  localTtsEndpoints() {
     const base = String(this.localTtsUrl || '').replace(/\/+$/, '');
-    const endpoint = /\/audio\/speech$/i.test(base)
+    const speech = /\/audio\/speech$/i.test(base)
       ? base
       : /\/v1$/i.test(base)
         ? `${base}/audio/speech`
         : `${base}/v1/audio/speech`;
-    const response = await axios({
-      method: 'POST',
-      url: endpoint,
-      data: {
-        model: this.localTtsModel,
-        voice: this.localTtsVoice,
-        input: text,
-        response_format: 'mp3'
-      },
-      headers: {
-        'Content-Type': 'application/json',
-        ...(process.env.LOCAL_TTS_API_KEY ? { Authorization: `Bearer ${process.env.LOCAL_TTS_API_KEY}` } : {})
-      },
-      responseType: 'arraybuffer',
-      timeout: 120000
-    });
-    const buffer = Buffer.from(response.data);
-    if (!buffer.length) {
-      throw new Error('Local TTS endpoint returned empty audio');
+    const root = speech.replace(/\/v1\/audio\/speech$/i, '').replace(/\/audio\/speech$/i, '');
+    return { speech, root };
+  }
+
+  // Chatterbox-TTS-Server clones a voice from a file in its reference_audio/
+  // folder. LOCAL_TTS_VOICE_FILE uploads that sample once and uses its name.
+  async ensureLocalTtsVoice() {
+    const voiceFile = process.env.LOCAL_TTS_VOICE_FILE;
+    if (!voiceFile) return this.localTtsVoice;
+    if (this.localTtsVoiceUploaded) return this.localTtsVoiceUploaded;
+    const fileName = path.basename(voiceFile);
+    try {
+      const FormData = require('form-data');
+      const form = new FormData();
+      form.append('files', await fs.readFile(voiceFile), { filename: fileName });
+      await axios.post(`${this.localTtsEndpoints().root}/upload_reference`, form, {
+        headers: form.getHeaders(),
+        timeout: 60000,
+        maxBodyLength: 50 * 1024 * 1024
+      });
+      this.logger.info(`Uploaded reference voice ${fileName} to the local TTS server`);
+    } catch (error) {
+      this.logger.warn(`Could not upload LOCAL_TTS_VOICE_FILE (${error.message}); assuming ${fileName} is already on the server`);
+    }
+    this.localTtsVoiceUploaded = fileName;
+    return fileName;
+  }
+
+  splitTextForTTS(text, maxChars) {
+    const clean = String(text || '').trim();
+    if (!maxChars || clean.length <= maxChars) return clean ? [clean] : [];
+    const sentences = clean.match(/[^.!?\n]+(?:[.!?]+["')\]]*|\n+|$)/g) || [clean];
+    const chunks = [];
+    let current = '';
+    for (const raw of sentences) {
+      let sentence = raw.trim();
+      if (!sentence) continue;
+      while (sentence.length > maxChars) {
+        const cut = sentence.lastIndexOf(' ', maxChars) > maxChars / 2 ? sentence.lastIndexOf(' ', maxChars) : maxChars;
+        if (current) { chunks.push(current); current = ''; }
+        chunks.push(sentence.slice(0, cut).trim());
+        sentence = sentence.slice(cut).trim();
+      }
+      if (current && current.length + 1 + sentence.length > maxChars) {
+        chunks.push(current);
+        current = sentence;
+      } else {
+        current = current ? `${current} ${sentence}` : sentence;
+      }
+    }
+    if (current) chunks.push(current);
+    return chunks;
+  }
+
+  buildLocalTtsPayload(input, voice) {
+    const payload = { model: this.localTtsModel, voice, input, response_format: 'mp3' };
+    const speed = Number.parseFloat(process.env.LOCAL_TTS_SPEED);
+    const seed = Number.parseInt(process.env.LOCAL_TTS_SEED, 10);
+    if (Number.isFinite(speed)) payload.speed = speed;
+    if (Number.isFinite(seed)) payload.seed = seed;
+    if (process.env.LOCAL_TTS_LANGUAGE) payload.language = process.env.LOCAL_TTS_LANGUAGE;
+    return payload;
+  }
+
+  async generateLocalOpenAITTS(text, outputPath) {
+    const { speech: endpoint } = this.localTtsEndpoints();
+    const voice = await this.ensureLocalTtsVoice();
+    const chunkChars = Number.parseInt(process.env.LOCAL_TTS_CHUNK_CHARS || '1500', 10);
+    const chunks = this.splitTextForTTS(text, Number.isFinite(chunkChars) && chunkChars > 0 ? chunkChars : 0);
+    if (!chunks.length) throw new Error('No narration text to synthesize');
+    const timeout = Number.parseInt(process.env.LOCAL_TTS_TIMEOUT_MS || '600000', 10) || 600000;
+    const buffers = [];
+    for (const [index, chunk] of chunks.entries()) {
+      if (chunks.length > 1) this.logger.info(`Local TTS chunk ${index + 1}/${chunks.length}`);
+      const response = await axios({
+        method: 'POST',
+        url: endpoint,
+        data: this.buildLocalTtsPayload(chunk, voice),
+        headers: {
+          'Content-Type': 'application/json',
+          ...(process.env.LOCAL_TTS_API_KEY ? { Authorization: `Bearer ${process.env.LOCAL_TTS_API_KEY}` } : {})
+        },
+        responseType: 'arraybuffer',
+        timeout
+      });
+      const buffer = Buffer.from(response.data);
+      if (!buffer.length) {
+        throw new Error('Local TTS endpoint returned empty audio');
+      }
+      buffers.push(buffer);
     }
     await fs.mkdir(path.dirname(outputPath), { recursive: true });
-    await fs.writeFile(outputPath, buffer);
-    this.logger.info(`Local TTS generation complete (${this.localTtsModel})`);
+    if (buffers.length === 1) {
+      await fs.writeFile(outputPath, buffers[0]);
+    } else {
+      await this.joinAudioChunks(buffers, outputPath);
+    }
+    this.logger.info(`Local TTS generation complete (${this.localTtsModel}, voice ${voice})`);
     return outputPath;
+  }
+
+  async joinAudioChunks(buffers, outputPath) {
+    const partsDir = `${outputPath}.parts`;
+    await fs.mkdir(partsDir, { recursive: true });
+    try {
+      const files = [];
+      for (const [index, buffer] of buffers.entries()) {
+        const file = path.join(partsDir, `part-${String(index).padStart(3, '0')}.mp3`);
+        await fs.writeFile(file, buffer);
+        files.push(file);
+      }
+      const listFile = path.join(partsDir, 'list.txt');
+      await fs.writeFile(listFile, files.map(file => `file '${file.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`).join('\n'));
+      try {
+        await runFFmpeg(['-y', '-f', 'concat', '-safe', '0', '-i', listFile, '-c:a', 'libmp3lame', '-b:a', '192k', outputPath]);
+      } catch (error) {
+        // MP3 frames can be concatenated byte-wise; good enough without FFmpeg.
+        this.logger.warn(`FFmpeg concat failed (${error.message}); joining MP3 chunks directly`);
+        await fs.writeFile(outputPath, Buffer.concat(buffers));
+      }
+    } finally {
+      await fs.rm(partsDir, { recursive: true, force: true }).catch(() => {});
+    }
   }
 
   async generateEdgeTTS(text, outputPath) {
@@ -351,18 +450,10 @@ class AIVideoGenerator {
     this.logger.info(`Generating ${count} visual assets with style: ${style}`);
 
     try {
-      if (!this.openai && !this.gemini) {
-        if (this.stockBRoll?.isAvailable() && process.env.STOCK_BROLL_ENABLED !== 'false') {
-          const stockPhotos = await this.stockBRoll.fetchForScenes([prompt], {
-            mediaType: 'photo',
-            orientation: 'landscape',
-            maxClips: count
-          });
-          if (stockPhotos.length) {
-            this.lastStockAssets.push(...stockPhotos);
-            return stockPhotos.map(item => item.localPath);
-          }
-        }
+      const preferStock = String(process.env.VISUAL_SOURCE || '').toLowerCase() === 'stock';
+      if (preferStock || (!this.openai && !this.gemini)) {
+        const stockPaths = await this.tryStockPhotos(prompt, count);
+        if (stockPaths) return stockPaths;
         return await this.simulateVisualAssets(prompt, style, count);
       }
 
@@ -379,8 +470,23 @@ class AIVideoGenerator {
       return localPaths;
     } catch (error) {
       this.logger.error('Visual asset generation failed:', error);
+      // Free-tier Gemini keys cannot generate images; real stock footage beats placeholders.
+      const stockPaths = await this.tryStockPhotos(prompt, count).catch(() => null);
+      if (stockPaths) return stockPaths;
       return await this.simulateVisualAssets(prompt, style, count);
     }
+  }
+
+  async tryStockPhotos(prompt, count) {
+    if (!this.stockBRoll?.isAvailable() || process.env.STOCK_BROLL_ENABLED === 'false') return null;
+    const stockPhotos = await this.stockBRoll.fetchForScenes([prompt], {
+      mediaType: 'photo',
+      orientation: 'landscape',
+      maxClips: count
+    });
+    if (!stockPhotos.length) return null;
+    this.lastStockAssets.push(...stockPhotos);
+    return stockPhotos.map(item => item.localPath);
   }
 
   async generateImage(prompt, imagePath) {
