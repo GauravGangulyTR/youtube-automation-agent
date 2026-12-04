@@ -6,6 +6,8 @@ This guide sets up a faceless channel on one Windows laptop:
 - **Narration:** your own cloned voice from a local [Chatterbox-TTS-Server](https://github.com/devnen/Chatterbox-TTS-Server).
 - **Visuals:** free Pexels stock B-roll with local Ken Burns motion.
 
+On a personal laptop with admin rights, the [complete setup and usage guide](complete-setup-guide.md) is easier to follow and covers voice recording in detail.
+
 It was written for a laptop with an NVIDIA RTX 4050 (6 GB VRAM), 24 GB RAM, and a recent Intel CPU. Every step works without administrator rights.
 
 > **Work laptop?** Check your employer's IT policy before installing tools or running servers on a managed device. The steps below install only into your user profile, but policy may still forbid them.

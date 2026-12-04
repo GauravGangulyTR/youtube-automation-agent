@@ -209,6 +209,7 @@ Details are in the [feature guide](docs/features.md#automation-schedule).
 
 ## Docs
 
+- [Complete setup and usage guide](docs/complete-setup-guide.md): install, configure, record and clone your own voice, and run a "What If" space channel end to end.
 - [Windows local setup](docs/windows-local-setup.md): step-by-step for a Windows laptop (no admin rights needed) with Gemini, your own cloned voice, Pexels, and Ollama.
 - [Feature guide](docs/features.md): a walkthrough of every studio and gate.
 - [AI providers](docs/providers.md): text, narration, image, and video providers with keys and limits.

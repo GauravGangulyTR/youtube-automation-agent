@@ -1,0 +1,516 @@
+# Complete setup and usage guide
+
+A step-by-step guide to running this agent on a personal Windows laptop for a faceless **Space & Science "What If"** channel, narrated in **your own cloned voice**.
+
+It assumes this hardware (any similar laptop works):
+
+| Part | Value |
+| --- | --- |
+| CPU | Intel Core i5-13450HX |
+| RAM | 24 GB |
+| GPU | NVIDIA GeForce RTX 4050 Laptop, 6 GB VRAM |
+| Disk | About 30 GB free is enough (models, voice server, rendered videos) |
+| OS | Windows 11, 64-bit, with administrator rights |
+
+> On a work laptop without admin rights, use [Windows local setup](windows-local-setup.md) instead; it covers the portable, no-admin install.
+
+**Contents**
+
+1. [What the agent does](#1-what-the-agent-does)
+2. [How a video is made](#2-how-a-video-is-made)
+3. [What it costs](#3-what-it-costs)
+4. [Install the tools](#4-install-the-tools)
+5. [Download and install the agent](#5-download-and-install-the-agent)
+6. [Get your free API keys](#6-get-your-free-api-keys)
+7. [Set up the voice server (Chatterbox)](#7-set-up-the-voice-server-chatterbox)
+8. [Record your voice sample](#8-record-your-voice-sample)
+9. [Clone and test your voice](#9-clone-and-test-your-voice)
+10. [Configure the agent (.env)](#10-configure-the-agent-env)
+11. [Start the agent and fill in Channel setup](#11-start-the-agent-and-fill-in-channel-setup)
+12. [Make your first video](#12-make-your-first-video)
+13. [Review, approve, and publish](#13-review-approve-and-publish)
+14. [Connect YouTube (optional)](#14-connect-youtube-optional)
+15. [Daily and weekly routine](#15-daily-and-weekly-routine)
+16. [Optional: Ollama as an offline backup](#16-optional-ollama-as-an-offline-backup)
+17. [Updating](#17-updating)
+18. [Troubleshooting](#18-troubleshooting)
+19. [Rules and good practice](#19-rules-and-good-practice)
+
+---
+
+## 1. What the agent does
+
+The agent is a local web app (a dashboard at `http://127.0.0.1:3456`) that runs a team of AI "agents", each doing one job of a YouTube production team:
+
+| Agent / feature | What it does for you |
+| --- | --- |
+| **News & updates** | Reads NASA, Space.com, Universe Today (or any feeds you choose) and lists fresh, dated stories, ranked by how new they are and how many outlets cover them. Skips topics you have already made. |
+| **Outlier radar** | Finds videos in your niche that perform far above their channel's normal views, and ideas your audience asks for. |
+| **Content strategy** | Plans topics, angles, and a content calendar from your channel goal, audience, news, and radar. |
+| **Source ingest + Evidence Desk** | Reads an article or URL you give it and records which facts came from which source, so scripts cite real sources. |
+| **Script writer** | Writes a hook, a story-driven script, chapters, and a call to action in your brand voice. |
+| **Narration (TTS)** | Turns the script into speech—**in your own voice** through the local Chatterbox server. |
+| **Visuals** | Finds free Pexels stock photos and videos for each scene, and adds slow Ken Burns zooms. |
+| **Video assembly** | Uses FFmpeg to join narration, visuals, transitions, animated word-by-word captions, and optional background music into a real MP4. |
+| **Thumbnail designer** | Creates a thumbnail and lets you preview it in a simulated YouTube feed (mobile/desktop, dark/light). |
+| **SEO optimizer** | Writes titles, descriptions, tags, and chapters. |
+| **Shorts** | Cuts vertical Shorts from the long video. |
+| **Dubbing studio** | Translates and dubs into 10 languages (Hindi, Spanish, and more). |
+| **Quality review** | Checks for blocked topics, missing sources, and placeholder media before you can approve. |
+| **Publishing & scheduling** | Uploads approved videos to YouTube at scheduled times (only after you connect YouTube). |
+| **Analytics & engagement** | Reads views, retention, and comments, and suggests lessons for future videos—which you approve before they are used. |
+| **Autonomous operator** | Optional: plans and produces videos on its own from your channel mandate. **It still waits for your approval before anything is published.** |
+
+**What it does not do:** it never publishes without your approval, it does not invent statistics it cannot source, and it does not make you famous by itself—topic choice, titles, and thumbnails still need your judgement.
+
+## 2. How a video is made
+
+```mermaid
+flowchart LR
+    A[News feeds / Outlier radar / your idea] --> B[Strategy: pick topic & angle]
+    B --> C[Source ingest + Evidence Desk]
+    C --> D[Script writer - Gemini]
+    D --> E[Narration in your voice - Chatterbox]
+    D --> F[Visuals - Pexels stock + Ken Burns]
+    E --> G[FFmpeg assembly + captions + music]
+    F --> G
+    G --> H[Thumbnail + SEO + Shorts]
+    H --> I{You review & approve}
+    I -->|approved| J[Schedule / upload to YouTube]
+    I -->|changes| D
+    J --> K[Analytics & comments]
+    K --> B
+```
+
+Everything runs on your laptop. Only the text writing goes to Google Gemini (with your key), and stock media comes from Pexels.
+
+## 3. What it costs
+
+| Piece | Cost | Limit to know about |
+| --- | --- | --- |
+| Gemini text | Free tier | Only a few requests per minute and a small daily quota. One video uses several requests, so expect **about 2–5 videos per day**. The agent waits and retries automatically when it hits the per-minute limit. The quota resets at midnight US Pacific time (1:30 PM IST in winter, 12:30 PM IST in summer). |
+| Chatterbox voice | Free, local | Uses your GPU. |
+| Pexels stock media | Free | Generous limits for this use. |
+| Video rendering | Free, local | Uses FFmpeg on your CPU. |
+| YouTube API | Free | Daily upload quota is enough for a few uploads per day. |
+
+Free Gemini keys **cannot** generate images or use Google Search grounding; the agent automatically uses Pexels instead, and writes scripts without search grounding.
+
+---
+
+## 4. Install the tools
+
+Open **PowerShell as Administrator** (Start → type *PowerShell* → right-click → *Run as administrator*) and run:
+
+```powershell
+winget install Git.Git
+winget install OpenJS.NodeJS.LTS
+winget install Python.Python.3.10
+```
+
+- **Git** downloads the code.
+- **Node.js LTS** runs the agent.
+- **Python 3.10** runs the Chatterbox voice server. It must be **3.10**—Chatterbox's dependencies don't install on 3.11 or newer.
+
+Then update your NVIDIA driver from the **NVIDIA App** (or nvidia.com/drivers).
+
+Close PowerShell, open a **new normal** PowerShell window, and check:
+
+```powershell
+git --version
+node -v        # should print v22 or newer
+npm -v
+py -3.10 --version
+nvidia-smi     # should list the RTX 4050
+```
+
+If `npm` says "running scripts is disabled on this system", run once:
+
+```powershell
+Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+```
+
+## 5. Download and install the agent
+
+```powershell
+cd $HOME\Documents
+git clone https://github.com/GauravGangulyTR/youtube-automation-agent.git
+cd youtube-automation-agent
+npm ci
+npx playwright install chromium
+```
+
+`npm ci` installs everything, including FFmpeg. `playwright install chromium` downloads a small browser used to render thumbnails and motion slides.
+
+Optional check that everything works:
+
+```powershell
+npm test
+```
+
+## 6. Get your free API keys
+
+1. **Gemini** — go to [aistudio.google.com/apikey](https://aistudio.google.com/apikey), sign in with a Google account, click **Create API key**, and copy it.
+2. **Pexels** — go to [pexels.com/api](https://www.pexels.com/api/), create a free account, request an API key, and copy it.
+
+Now run the setup wizard inside the agent folder:
+
+```powershell
+npm run walkthrough
+```
+
+- Choose **Google Gemini** as the AI provider and paste the key.
+- When asked about YouTube, **skip it for now** (section 14 covers it).
+- Enter the channel name and audience if asked (you can change them later).
+
+The wizard writes your settings to the `.env` file. Never share or upload `.env`; it holds your keys.
+
+---
+
+## 7. Set up the voice server (Chatterbox)
+
+[Chatterbox-TTS-Server](https://github.com/devnen/Chatterbox-TTS-Server) is a free, open-source program that clones a voice from a short recording and speaks any text in it. It runs locally on your RTX 4050.
+
+```powershell
+cd $HOME\Documents
+git clone https://github.com/devnen/Chatterbox-TTS-Server.git
+cd Chatterbox-TTS-Server
+.\start.bat
+```
+
+On the first run the launcher asks a few questions:
+
+1. **Installation type** → choose **Portable Mode** (the default). It creates its own private Python 3.10, so it won't clash with anything else.
+2. **Hardware** → choose **NVIDIA GPU (CUDA)**.
+3. Wait. It downloads PyTorch and the model—several GB, 10–30 minutes depending on your internet.
+
+When it finishes, it starts the server and opens the web UI at **http://127.0.0.1:8004**. Keep this window open while making videos.
+
+Next time, just run `.\start.bat` again; it starts in seconds.
+
+**Which engine?** The web UI has an engine dropdown:
+
+- **Original Chatterbox** — best English quality and has an *Exaggeration* (emotion) slider. Recommended for narration.
+- **Chatterbox-Turbo** — faster and lighter on VRAM. Use it if Original is slow or runs out of memory.
+- **Multilingual** — only if you narrate in another language (for example Hindi). Then also set `LOCAL_TTS_LANGUAGE` (section 10).
+
+## 8. Record your voice sample
+
+This is the most important step for good narration. The clone copies **everything** in the sample: your tone, your mic, the room echo, and any background noise.
+
+### What you need
+
+- A quiet room with soft things (bed, curtains, wardrobe of clothes) to reduce echo. A closet full of clothes is excellent.
+- A microphone. A USB mic or a good headset mic is best; a phone's voice recorder held 15–20 cm from your mouth also works well. Avoid the laptop's built-in mic if possible.
+- A recorder:
+  - **Windows Sound Recorder** (built into Windows), or
+  - **Audacity** (free, `winget install Audacity.Audacity`) for trimming and noise removal.
+
+### How to record
+
+1. Turn off fans, AC, and notifications. Close the window.
+2. Sit or stand comfortably, mic slightly to the side of your mouth (to avoid "p" and "b" pops), 15–20 cm away.
+3. Speak in the **exact style you want in your videos**—for a "What If" space channel: calm, curious, slightly dramatic, like a documentary narrator. Not a monotone reading voice.
+4. Record **20–30 seconds** of continuous speech; you will trim it to the best **10–20 seconds**.
+5. Do 3–4 takes and keep the best one.
+
+### What to read
+
+Read something in the style of your channel. For example:
+
+> What if the Sun suddenly disappeared? For eight minutes, nothing would change. The sky would still be bright, and the Earth would feel warm. But then, all at once, the light would go out. And without the Sun's gravity holding us, our planet would drift off into the darkness of space, travelling in a straight line at nearly thirty kilometres every second. So what would happen to us next?
+
+### Clean it up (Audacity)
+
+1. **Trim** silence at the start and end, and any mistakes, coughs, or breaths that are too loud. Keep 10–20 seconds.
+2. If there is a constant hiss: select a second of silence → **Effect → Noise Removal and Repair → Noise Reduction → Get Noise Profile**, then select all → apply it gently (6–12 dB).
+3. **Effect → Normalize** to −1 dB so the volume is consistent.
+4. **File → Export Audio** as **WAV**, mono, 24000 Hz or 44100 Hz, 16-bit. Name it `my_voice.wav`.
+
+### Checklist for a good sample
+
+- [ ] 10–20 seconds long
+- [ ] Only your voice—no music, no other people, no TV
+- [ ] No echo; sounds "close" and clear
+- [ ] Natural, expressive delivery in your channel's style
+- [ ] Consistent volume, no clipping (no crackling on loud words)
+- [ ] It's **your** voice (only clone voices you own or have permission to use)
+
+## 9. Clone and test your voice
+
+1. Copy `my_voice.wav` into the server's reference folder:
+
+   ```powershell
+   Copy-Item $HOME\Music\my_voice.wav $HOME\Documents\Chatterbox-TTS-Server\reference_audio\
+   ```
+
+   (Or use the **upload** button in the web UI's reference audio section.)
+
+2. In the web UI at http://127.0.0.1:8004:
+   - Set **Voice Mode** to **Voice Cloning**.
+   - Pick `my_voice.wav` as the reference file (click refresh if it's not listed).
+   - Paste a paragraph of a script and click **Generate**.
+
+3. Listen and tune:
+
+   | Setting | Start at | If it sounds… |
+   | --- | --- | --- |
+   | **Exaggeration** (Original engine) | 0.5 | flat/robotic → raise to 0.6–0.7; over-acted → lower to 0.3–0.4 |
+   | **CFG weight** | 0.5 | rushed → lower to 0.3–0.4 (slower, more deliberate); too slow → raise |
+   | **Temperature** | 0.8 | unstable or odd words → lower to 0.6–0.7 |
+   | **Speed factor** | 1.0 | adjust to taste (0.9–1.1) |
+   | **Seed** | 42 | keep **one fixed number** so every video sounds the same |
+
+4. When you like it, click **Save defaults** (saves to the server's `config.yaml`). The agent only sends the voice, seed, speed, and language; the other sliders come from these saved defaults.
+
+5. If the clone doesn't sound like you, the fix is almost always a **better sample**: quieter room, closer mic, more expressive reading. Try a new recording before changing sliders.
+
+**How it stays consistent across videos:** the agent always sends the same reference file (`LOCAL_TTS_VOICE`) and the same seed (`LOCAL_TTS_SEED`), and the server reuses its cached voice analysis. Long scripts are split into sentence chunks (`LOCAL_TTS_CHUNK_CHARS`) and joined into one audio track, so a 12-minute video works without timeouts.
+
+---
+
+## 10. Configure the agent (.env)
+
+Open the `.env` file in the agent folder with Notepad:
+
+```powershell
+cd $HOME\Documents\youtube-automation-agent
+notepad .env
+```
+
+The walkthrough already added your Gemini key. Add or change these lines:
+
+```env
+# --- Channel ---
+CHANNEL_NAME=Nova Ifs
+DEFAULT_AUTHOR=Nova Ifs
+TARGET_AUDIENCE=Curious viewers 13-45 worldwide who love space, physics and mind-bending what-if scenarios
+
+# --- Visuals: free stock footage with slow zooms ---
+PEXELS_API_KEY=paste-your-pexels-key
+VISUAL_SOURCE=stock
+VIDEO_MOTION_EFFECT=kenburns
+VIDEO_PROVIDER=slideshow
+VIDEO_ASPECT_RATIO=16:9
+
+# --- Narration in your own voice (Chatterbox) ---
+TTS_PROVIDER=local
+LOCAL_TTS_URL=http://127.0.0.1:8004/v1
+LOCAL_TTS_VOICE=my_voice.wav
+LOCAL_TTS_SEED=42
+# LOCAL_TTS_SPEED=1.0
+# LOCAL_TTS_LANGUAGE=en
+# LOCAL_TTS_CHUNK_CHARS=1500
+# LOCAL_TTS_TIMEOUT_MS=600000
+
+# --- News sources for space & science ---
+NEWS_FEEDS=https://www.nasa.gov/feed/,https://www.space.com/feeds/all,https://www.universetoday.com/feed/
+NEWS_MAX_AGE_DAYS=7
+
+# --- Free-tier safety ---
+AI_RATE_LIMIT_MAX_RETRIES=3
+AI_RATE_LIMIT_BASE_MS=15000
+GEMINI_SEARCH_GROUNDING=false
+
+# --- Background music (optional, must be royalty-free) ---
+# BGM_TRACK_PATH=C:\Users\you\Music\space-ambient.mp3
+# BGM_VOLUME=0.16
+
+# --- YouTube defaults ---
+YOUTUBE_REGION=US
+DEFAULT_PRIVACY_STATUS=private
+```
+
+What each setting does:
+
+| Setting | Meaning |
+| --- | --- |
+| `TTS_PROVIDER=local` | Use your local voice server for narration. |
+| `LOCAL_TTS_VOICE` | File name of your voice sample inside Chatterbox's `reference_audio` folder. |
+| `LOCAL_TTS_VOICE_FILE` | Alternative: a full path to your sample; the agent uploads it to the server automatically. |
+| `LOCAL_TTS_SEED` | Fixed number that keeps your voice consistent from video to video. |
+| `LOCAL_TTS_CHUNK_CHARS` | How much text is sent per request. Lower (800) if narration times out. |
+| `VISUAL_SOURCE=stock` | Use Pexels instead of AI images (free Gemini keys can't make images). |
+| `VIDEO_MOTION_EFFECT=kenburns` | Slow pan/zoom on each image so the video feels alive. |
+| `NEWS_FEEDS` | Comma-separated RSS/Atom feeds shown in **News & updates**. |
+| `NEWS_MAX_AGE_DAYS` | Ignore stories older than this. |
+| `AI_RATE_LIMIT_*` | How many times and how long to wait when Gemini says "too many requests". |
+| `GEMINI_SEARCH_GROUNDING` | Live Google Search fact-checking. Needs a paid (billing-enabled) key; leave `false` on free. |
+| `BGM_TRACK_PATH` | Background music file; it is automatically lowered when you speak. |
+| `DEFAULT_PRIVACY_STATUS=private` | Uploads start as private so you can check them on YouTube first. |
+
+Save the file. Settings in `.env` are read when the agent starts, so restart it after changes.
+
+## 11. Start the agent and fill in Channel setup
+
+Every time you work on videos:
+
+1. Start the voice server: open PowerShell →
+   ```powershell
+   cd $HOME\Documents\Chatterbox-TTS-Server; .\start.bat
+   ```
+2. Start the agent in a **second** PowerShell window →
+   ```powershell
+   cd $HOME\Documents\youtube-automation-agent; npm start
+   ```
+3. Open **http://127.0.0.1:3456** in your browser.
+
+The first time, open **Channel setup** (last item in the left menu) and fill it in:
+
+| Field | Value |
+| --- | --- |
+| Channel name | Nova Ifs |
+| Default format | Story |
+| Channel goal | Turn real space science into gripping "What if…?" scenarios, explained step by step with real physics, so viewers learn without noticing. |
+| Target audience | Curious viewers 13–45 worldwide, non-experts who love space, black holes, planets and "what would happen if" questions. |
+| Brand voice | Calm, awe-filled, cinematic; simple words, real science, a little suspense |
+| Timezone | Asia/Kolkata |
+| Default call to action | Which "what if" should we explore next? Tell us in the comments and subscribe for a new universe every week. |
+| Visual direction | Cinematic space imagery, deep blues and purples, slow zooms, starfields, planets, minimal on-screen text |
+| Blocked topics or terms | flat earth, astrology, conspiracy, fake NASA leak, doomsday date, alien cover-up |
+| Require approval before scheduling | On |
+| Video provider | Local slideshow · no provider cost |
+| Generation mode | Local slideshow only |
+
+Click **Save channel setup**. Every agent now follows these rules.
+
+Then open **Production readiness** to see which pieces are connected and what is still missing.
+
+## 12. Make your first video
+
+You have three ways to start a video:
+
+### A. From the news (best for fresh topics)
+
+1. Open **News & updates** → **Refresh feeds**.
+2. Pick a story that can become a "What if" (for example *"NASA spots asteroid passing close to Earth"* → *"What if that asteroid hit Earth?"*).
+3. Click **Create video from this**. The generator opens with the article loaded as a source.
+4. Edit the topic into a "What if…?" question, then choose the options below and click generate.
+
+### B. From your own idea
+
+1. Click **+ Create video** (top of the dashboard).
+2. Type the topic, for example: *What if Earth had rings like Saturn?*
+3. Choose:
+   - **Length:** Medium · 8–12 min (best for watch time) — or Short for a quick test.
+   - **Format:** Story.
+   - **Caption style:** Karaoke Bold or Clean Editorial for long videos; Kinetic Pop for Shorts.
+4. Generate.
+
+### C. Let the agent plan
+
+1. Open **Autonomous operator**, write your mandate (for example *"Two What If space videos per week, based on real science and recent news"*), and start a run.
+2. It plans topics from news, radar, and your history, and produces drafts. They all wait in **Pipeline** for your approval.
+
+**What happens while it generates** (watch progress on the dashboard):
+
+1. Research and outline (Gemini) → 2. script → 3. narration in your voice (Chatterbox; the GPU fan will spin up) → 4. stock visuals from Pexels → 5. FFmpeg assembly with captions → 6. thumbnail, title, description, tags → 7. Shorts.
+
+A 10-minute video typically takes **10–30 minutes** on this laptop, mostly for narration and rendering. Files are saved to:
+
+- `data\videos\` — long videos
+- `data\shorts\` — Shorts
+- `data\exports\` — export packs for TikTok, Reels, X, LinkedIn
+
+**First-time tip:** make a **Short · 2–4 min** test video first to check your voice and visuals before doing long videos.
+
+## 13. Review, approve, and publish
+
+Open **Pipeline** and click the new video.
+
+1. **Watch the whole video.** Check the voice, the visuals match what is being said, and captions are correct.
+2. **Check the facts** in the Evidence Desk. Every claim should trace to a real source. Fix or remove anything you can't verify.
+3. **Check the thumbnail** in the feed simulator (mobile + dark mode is how most people see it).
+4. **Edit the title** if needed: start with "What If…", keep it under ~60 characters, one clear idea.
+5. Confirm media rights (Pexels media is free to use) and fact review.
+6. Choose: **Approve**, **Save**, **Regenerate** (a scene or the whole thing), or **Reject**.
+
+Approved videos are scheduled in **Calendar & ideas** (if YouTube is connected) or you upload the MP4 manually.
+
+**Manual upload in YouTube Studio:**
+
+- Visibility: **Private** first → check → then **Public** or **Scheduled**.
+- Category: **Science & Technology**. Audience: **No, it's not made for kids**.
+- Upload captions: the `.srt` file next to the MP4.
+- **Altered or synthetic content:** answer **Yes** if a video shows realistic AI-generated scenes that could be mistaken for real events. A cloned narration of your own voice over stock footage usually doesn't need it, but if in doubt, tick it.
+- Best time for a global audience: **6–9 PM US Eastern** (about 4:30–7:30 AM IST)—use YouTube's scheduler.
+
+## 14. Connect YouTube (optional)
+
+Do this once you are happy with your videos and want automatic scheduling, analytics, and competitor radar.
+
+1. Create a project in [Google Cloud Console](https://console.cloud.google.com/).
+2. Enable **YouTube Data API v3** and **YouTube Analytics API**.
+3. Create an **OAuth 2.0 Client ID** of type **Desktop app**. Download the JSON and save it as `config\credentials.json` in the agent folder.
+4. In **Google Auth Platform → Audience**, add the Google account that owns your channel as a **test user**.
+5. Run `npm run walkthrough` again and complete the YouTube sign-in.
+6. In the dashboard, open **Production readiness → Run verified check**.
+
+While the Google app is in *Testing* mode, sign-in expires every 7 days; just run the walkthrough sign-in again.
+
+## 15. Daily and weekly routine
+
+**Each working session (about 1 hour):**
+
+1. Start Chatterbox, then the agent.
+2. **News & updates** → **Refresh feeds** → pick 1 story; or pick one idea from **Calendar & ideas**.
+3. Generate → review → approve.
+4. Post 1–2 Shorts cut from previous videos.
+
+**Each week:**
+
+- Aim for **1–2 long videos + 3–5 Shorts**. Consistent quality beats daily uploads.
+- Check **Analytics** (retention: where do people leave?) and **Engagement** (comments asking for new "what ifs").
+- Approve useful lessons the agent suggests; they shape future scripts.
+- Check **Outlier radar** for "what if" videos that are breaking out right now.
+
+**Starter topic list:** What if the Sun vanished? · What if you fell into a black hole? · What if Earth stopped spinning? · What if the Moon crashed into Earth? · What if Jupiter became a star? · What if we nuked Mars? · What if Earth had rings? · What if a rogue planet passed the Solar System? · What if you lived on Venus for a day? · What if the speed of light were 100 km/h?
+
+## 16. Optional: Ollama as an offline backup
+
+When Gemini's daily free quota runs out, you can keep writing scripts with a local model.
+
+```powershell
+winget install Ollama.Ollama
+ollama pull qwen3:8b
+```
+
+`qwen3:8b` (~5 GB) fits your 6 GB GPU; `gemma3:4b` is faster and lighter. Don't use `llama3.3`—it needs ~43 GB. Switch provider with `npm run walkthrough` (choose Ollama), or back to Gemini later.
+
+**Important:** don't run Ollama and Chatterbox on the GPU at the same time—6 GB isn't enough for both. Generate the script first, stop Ollama (`ollama stop qwen3:8b`), then generate narration.
+
+## 17. Updating
+
+```powershell
+cd $HOME\Documents\youtube-automation-agent
+git pull origin master
+npm ci
+```
+
+Your `.env`, videos, and database are not touched by updates. To update Chatterbox, run `git pull` in its folder and start it with `.\start.bat`.
+
+## 18. Troubleshooting
+
+| Problem | Fix |
+| --- | --- |
+| `npm` "running scripts is disabled" | `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`, or use `npm.cmd`. |
+| Narration fails with **404** | `my_voice.wav` isn't in Chatterbox's `reference_audio` folder, or the name in `LOCAL_TTS_VOICE` differs (it's case-sensitive). |
+| Narration fails with connection refused | Chatterbox isn't running. Start `.\start.bat` and check http://127.0.0.1:8004. |
+| Narration times out / CUDA out of memory | Close games, browsers with many tabs, and Ollama. Set `LOCAL_TTS_CHUNK_CHARS=800`, or switch Chatterbox to the Turbo engine. |
+| Voice doesn't sound like me | Re-record the sample (quieter room, closer mic, more expressive). Keep 10–20 s. |
+| Voice changes between videos | Set `LOCAL_TTS_SEED` and keep the same reference file; save defaults in the Chatterbox UI. |
+| `429` / `RESOURCE_EXHAUSTED` | Per-minute limits are retried automatically. A daily limit means wait for the reset (about 1:30 PM IST), or switch to Ollama. |
+| Slides are plain coloured backgrounds | `PEXELS_API_KEY` missing or wrong. |
+| News view shows a feed warning | That feed is temporarily down or blocked; others still load. Remove it from `NEWS_FEEDS` if it keeps failing. |
+| Missing `sqlite3` binding after updating Node | `npm rebuild sqlite3`. |
+| Dashboard won't open | Check the agent window for errors; make sure nothing else uses port 3456. |
+| YouTube sign-in `Error 403: access_denied` | Add your channel's Google account as a test user (section 14). |
+
+## 19. Rules and good practice
+
+- **Use only your own voice** (or one you have written permission to use).
+- **Use only media you have the rights to.** Pexels is free to use; background music must be royalty-free (for example the YouTube Audio Library).
+- **Avoid "mass-produced" content.** YouTube can demonetise channels that upload repetitive, template-like videos. Edit every script, add your own angle, and vary structure, titles, and visuals.
+- **Be accurate.** Space "what if" videos are speculative, but the science behind them should be real. Use the Evidence Desk and say clearly when something is a hypothetical.
+- **Disclose realistic synthetic content** with YouTube's "altered or synthetic content" setting when it applies.
+- **Keep your keys private.** Never share `.env` or `config\credentials.json`, and never commit them to Git.
