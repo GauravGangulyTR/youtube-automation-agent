@@ -160,9 +160,35 @@ Now run the setup wizard inside the agent folder:
 npm run walkthrough
 ```
 
-- Choose **Google Gemini** as the AI provider and paste the key.
-- When asked about YouTube, **skip it for now** (section 14 covers it).
-- Enter the channel name and audience if asked (you can change them later).
+Use the arrow keys and Enter to choose; right-click pastes. Answer each prompt like this:
+
+| Prompt | Your answer |
+| --- | --- |
+| An AI provider is already configured. Set up a different one? | **No** (only shown if Gemini is already set up) |
+| Which AI provider do you want to use? | **Google Gemini — free text/TTS tiers; paid AI images** |
+| Paste your gemini API key | Paste your AI Studio key, then press Enter. Nothing shows on screen while you paste; that's normal. |
+| Model to use | **gemini-4-hydrogen** (the default; press Enter) |
+| That key didn't work. Try pasting it again? | **Yes**, then paste the key again |
+| Which video provider should YouTube Automation Agent use? | **Local slideshow — no external video charges** |
+| How do you want to proceed? (YouTube) | **Skip for now** (section 14 covers connecting YouTube) |
+| What's your channel called? | `Nova Ifs` |
+| How often should it post? | **3 times per week** |
+| Describe your target audience in one line | `Curious viewers 13-45 worldwide who love space, physics and mind-bending what-if scenarios` |
+
+The final summary will show **Generate images**, **AI video clips** and **Upload to YouTube** as missing. That's expected: free Gemini keys can't make images (Pixabay/Pexels is used instead), you chose the free slideshow, and you skipped YouTube.
+
+If you instead see the older setup menu, answer its extra prompts like this:
+
+| Prompt | Your answer |
+| --- | --- |
+| Enter channel description | `What if the Sun vanished? What if Earth stopped spinning? Real space science, explained through mind-bending what-if scenarios.` |
+| Enter default video category ID | `28` (Science & Technology) |
+| Select default privacy setting | **private** |
+| Enter your website URL / business email | Leave empty, or add an email you want to be public |
+| Select content types to generate | Tick **Explainers** and **Stories** with Space, untick the rest, then press Enter |
+| Enter competitor channel IDs | Leave empty for now |
+| Preferred posting time | `04:30` (about 6 PM US Eastern) |
+| Select your preferred Text-to-Speech service | **Skip TTS Setup** (your own voice is set in `.env`, section 10) |
 
 The wizard writes your settings to the `.env` file. Never share or upload `.env`; it holds your keys.
 
