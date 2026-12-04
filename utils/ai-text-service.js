@@ -11,6 +11,36 @@ const GEMINI_MODELS = [
 const GEMINI_DEFAULT_MODEL = GEMINI_MODELS[0];
 // Floor for the single retry after a thinking model exhausts a small budget.
 const GEMINI_THINKING_RETRY_MIN_TOKENS = 1024;
+const RATE_LIMIT_MAX_DELAY_MS = 120000;
+
+function envInt(name, fallback) {
+  const value = Number.parseInt(process.env[name], 10);
+  return Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
+function isRateLimitError(error) {
+  if (!error) return false;
+  const message = String(error.message || '');
+  if (/insufficient_quota|billing/i.test(message)) return false;
+  const status = error.status ?? error.code ?? error.response?.status;
+  if (Number(status) === 429) return true;
+  return /RESOURCE_EXHAUSTED|rate.?limit|too many requests/i.test(message);
+}
+
+// Gemini puts "retryDelay": "17s" in the error details; OpenAI-compatible
+// APIs send a Retry-After header (seconds).
+function rateLimitDelayMs(error) {
+  const headers = error?.headers || error?.response?.headers;
+  let retryAfter = null;
+  if (headers) {
+    retryAfter = typeof headers.get === 'function' ? headers.get('retry-after') : headers['retry-after'];
+  }
+  const seconds = Number.parseFloat(retryAfter);
+  if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
+  const match = /retryDelay["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)s/i.exec(String(error?.message || ''))
+    || /retry in (\d+(?:\.\d+)?)\s*s/i.exec(String(error?.message || ''));
+  return match ? Number.parseFloat(match[1]) * 1000 : null;
+}
 
 const PROVIDERS = {
   openai: {
@@ -76,8 +106,9 @@ const PROVIDERS = {
   ollama: {
     name: 'Ollama (Local)',
     baseURL: 'http://127.0.0.1:11434/v1',
-    defaultModel: 'llama3.3',
-    models: ['llama3.3', 'qwen2.5:14b', 'qwen2.5:7b', 'gemma3', 'mistral'],
+    // 8B-class default fits a 6-8 GB GPU; llama3.3 is 70B and needs ~40 GB.
+    defaultModel: 'qwen3:8b',
+    models: ['qwen3:8b', 'gemma3:4b', 'llama3.1:8b', 'qwen3:14b', 'gemma3:12b', 'llama3.3'],
     envKey: 'OLLAMA_MODEL',
     baseURLEnvKey: 'OLLAMA_BASE_URL',
     local: true,
@@ -100,8 +131,65 @@ class AITextService {
     this.gemini = null;
     this.model = null;
     this.providerName = null;
+    this.sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    this.lastGrounding = null;
 
     this._init(credentials);
+  }
+
+  get searchGroundingEnabled() {
+    return Boolean(this.gemini) && /^(1|true|yes|on)$/i.test(String(process.env.GEMINI_SEARCH_GROUNDING || ''));
+  }
+
+  // Retries 429 / RESOURCE_EXHAUSTED with exponential backoff, honouring the
+  // provider's suggested delay. Free tiers allow only a few requests a minute.
+  async _withRateLimitRetry(operation) {
+    const maxRetries = envInt('AI_RATE_LIMIT_MAX_RETRIES', 3);
+    const baseMs = envInt('AI_RATE_LIMIT_BASE_MS', 15000);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await operation();
+      } catch (error) {
+        if (!isRateLimitError(error) || attempt >= maxRetries || /per.?day|PerDay|daily/i.test(String(error.message || ''))) {
+          throw error;
+        }
+        const suggested = rateLimitDelayMs(error);
+        const delay = Math.min(suggested ?? baseMs * 2 ** attempt, RATE_LIMIT_MAX_DELAY_MS);
+        this.logger.warn(`${this.providerName || 'AI provider'} rate limited; retry ${attempt + 1}/${maxRetries} in ${Math.round(delay / 1000)}s`);
+        await this.sleep(delay);
+      }
+    }
+  }
+
+  async _geminiGenerate(request, grounding) {
+    if (!grounding) {
+      return this._withRateLimitRetry(() => this.gemini.models.generateContent(request));
+    }
+    const groundedRequest = { ...request, config: { ...request.config, tools: [{ googleSearch: {} }] } };
+    try {
+      const response = await this._withRateLimitRetry(() => this.gemini.models.generateContent(groundedRequest));
+      this.lastGrounding = this._extractGrounding(response);
+      return response;
+    } catch (error) {
+      // Grounding is a paid-tier tool on most keys; never let it block a run.
+      this.logger.warn(`Google Search grounding unavailable (${error.message}); retrying without grounding`);
+      this.lastGrounding = null;
+      return this._withRateLimitRetry(() => this.gemini.models.generateContent(request));
+    }
+  }
+
+  _extractGrounding(response) {
+    const metadata = response?.candidates?.[0]?.groundingMetadata;
+    if (!metadata) return null;
+    const sources = [];
+    const seen = new Set();
+    for (const chunk of metadata.groundingChunks || []) {
+      const uri = chunk?.web?.uri;
+      if (!uri || seen.has(uri)) continue;
+      seen.add(uri);
+      sources.push({ url: uri, title: chunk.web.title || chunk.web.domain || uri });
+    }
+    return { queries: metadata.webSearchQueries || [], sources };
   }
 
   _init(credentials) {
@@ -178,11 +266,9 @@ class AITextService {
     if (this.gemini) {
       const config = { maxOutputTokens: maxTokens };
       if (!/^gemini-(?:3\.(?:[5-9]|\d{2,})|[4-9]|\d{2,})[.-]/.test(model)) config.temperature = temperature;
-      let response = await this.gemini.models.generateContent({
-        model,
-        contents: prompt,
-        config,
-      });
+      const grounding = Boolean(options.grounding) && this.searchGroundingEnabled;
+      if (!grounding) this.lastGrounding = null;
+      let response = await this._geminiGenerate({ model, contents: prompt, config }, grounding);
       let text = response && response.text;
 
       // Thinking models (gemini-3.x flash/pro) count thoughts against
@@ -190,11 +276,11 @@ class AITextService {
       // written. Retry once with room for the thoughts plus the answer.
       if (!this._hasText(text) && this._geminiFinishReason(response) === 'MAX_TOKENS') {
         const retryTokens = Math.max(maxTokens * 4, GEMINI_THINKING_RETRY_MIN_TOKENS);
-        response = await this.gemini.models.generateContent({
+        response = await this._geminiGenerate({
           model,
           contents: prompt,
           config: { ...config, maxOutputTokens: retryTokens },
-        });
+        }, grounding);
         text = response && response.text;
       }
 
@@ -223,7 +309,7 @@ class AITextService {
     for (let index = 0; index < tokenParams.length; index++) {
       const request = { ...params, ...tokenParams[index] };
       try {
-        const response = await this.client.chat.completions.create(request);
+        const response = await this._withRateLimitRetry(() => this.client.chat.completions.create(request));
         return this._extractContent(response);
       } catch (error) {
         lastError = error;
@@ -236,7 +322,7 @@ class AITextService {
         if (unsupportedTemperature) {
           const { temperature: _temperature, ...withoutTemperature } = request;
           try {
-            const response = await this.client.chat.completions.create(withoutTemperature);
+            const response = await this._withRateLimitRetry(() => this.client.chat.completions.create(withoutTemperature));
             return this._extractContent(response);
           } catch (retryError) {
             lastError = retryError;
@@ -305,4 +391,4 @@ class AITextService {
   }
 }
 
-module.exports = { AITextService, PROVIDERS, GEMINI_MODELS, GEMINI_DEFAULT_MODEL };
+module.exports = { AITextService, PROVIDERS, GEMINI_MODELS, GEMINI_DEFAULT_MODEL, isRateLimitError, rateLimitDelayMs };

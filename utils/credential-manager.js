@@ -768,7 +768,7 @@ class CredentialManager {
       {
         type: 'input',
         name: 'model',
-        message: 'Model name (e.g., llama3.3, qwen2.5:14b, gemma3):',
+        message: 'Model name (e.g., qwen3:8b, gemma3:4b, llama3.1:8b):',
         default: process.env.OLLAMA_MODEL || PROVIDERS.ollama.defaultModel
       }
     ]);

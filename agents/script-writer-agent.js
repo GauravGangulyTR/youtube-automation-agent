@@ -135,13 +135,15 @@ Channel constraints: ${strategy.channelConstraints || 'none beyond the factual-s
 Preferred call to action: ${strategy.callToAction || 'invite the viewer to subscribe'}
 Keywords: ${(strategy.keywords || []).join(', ')}
 Research sources: ${JSON.stringify(strategy.researchSources || [])}
-Avoid fabricated statistics, unsupported claims, and fake urgency. List every externally verifiable factual claim in claims. Use only exact URLs from Research sources; use an empty sourceUrls array when the supplied sources do not support a claim.`;
+Avoid fabricated statistics, unsupported claims, and fake urgency. List every externally verifiable factual claim in claims. Use only exact URLs from Research sources; use an empty sourceUrls array when the supplied sources do not support a claim.${this.aiTextService.searchGroundingEnabled ? '\nUse Google Search to check that facts are current as of today; prefer leaving out a claim over stating one you could not verify.' : ''}`;
 
     try {
       const response = await this.aiTextService.generateText(prompt, {
         maxTokens: 1800,
-        temperature: 0.7
+        temperature: 0.7,
+        grounding: true
       });
+      const groundingSources = this.aiTextService.lastGrounding?.sources || [];
       const parsed = this.parseAIJsonResponse(response);
       const sections = this.normalizeAISections(parsed.sections, strategy);
 
@@ -169,7 +171,8 @@ Avoid fabricated statistics, unsupported claims, and fake urgency. List every ex
           strategy,
           generatedAt: new Date().toISOString(),
           version: '1.0',
-          generationSource: 'ai'
+          generationSource: 'ai',
+          ...(groundingSources.length ? { groundingSources } : {})
         }
       };
     } catch (error) {

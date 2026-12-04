@@ -139,7 +139,7 @@ const AI_PROVIDER_GUIDE = {
     keyHint: 'local server URL or "ollama" (no API key needed)',
     instructions: [
       'Install Ollama from https://ollama.com/download',
-      'Run: ollama pull llama3.3',
+      'Run: ollama pull qwen3:8b   (fits 6-8 GB GPUs; use gemma3:4b on smaller cards)',
       'Press enter or enter "ollama" — no cloud API key required'
     ],
     models: [...PROVIDERS.ollama.models],
