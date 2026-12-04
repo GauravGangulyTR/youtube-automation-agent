@@ -856,6 +856,7 @@ function switchView(view) {
     operator: ['AUTONOMOUS OPERATOR', 'Give YouTube Automation Agent the strategy.'],
     pipeline: ['CONTENT OPERATIONS', 'From idea to published.'],
     radar: ['OUTLIER RADAR', 'Find proven demand before producing.'],
+    news: ['NEWS & UPDATES', 'Cover what just happened, with sources.'],
     calendar: ['EDITORIAL PLANNING', 'Plan before you generate.'],
     analytics: ['PERFORMANCE', 'Turn results into the next move.'],
     engagement: ['AUDIENCE ENGAGEMENT', 'Talk with the people watching.'],
@@ -867,6 +868,55 @@ function switchView(view) {
   location.hash = view;
   // Loaded on demand rather than in the 8-second dashboard poll to spare API quota.
   if (view === 'analytics') loadChannelSnapshot();
+  if (view === 'news' && !ui.newsLoaded) loadNews();
+}
+
+function formatAge(hours) {
+  if (hours === null || hours === undefined) return 'undated';
+  if (hours < 1) return 'just now';
+  if (hours < 48) return `${Math.round(hours)}h ago`;
+  return `${Math.round(hours / 24)}d ago`;
+}
+
+async function loadNews(force = false) {
+  const list = $('#news-list');
+  const notes = $('#news-notes');
+  const btn = $('#news-refresh-button');
+  if (!list) return;
+  if (btn) { btn.disabled = true; btn.textContent = 'Loading…'; }
+  list.innerHTML = empty('Fetching news feeds…');
+  try {
+    const res = await api(`/api/news${force ? '?refresh=1' : ''}`);
+    const result = res.result || {};
+    ui.newsLoaded = true;
+    ui.news = result.candidates || [];
+    const messages = [];
+    if (result.enabled === false) messages.push('News feeds are disabled (NEWS_FEEDS_ENABLED=false).');
+    if (result.errors?.length) messages.push(`${result.errors.length} of ${result.feeds?.length || 0} feeds failed: ${result.errors.map(item => item.feed).join(', ')}`);
+    if (result.skippedAsCovered) messages.push(`${result.skippedAsCovered} stories hidden because your channel already covered them.`);
+    if (notes) {
+      notes.textContent = messages.join(' ');
+      notes.classList.toggle('hidden', messages.length === 0);
+    }
+    if (!ui.news.length) {
+      list.innerHTML = empty('No fresh stories found. Add feeds with NEWS_FEEDS in .env or widen NEWS_MAX_AGE_DAYS.');
+      return;
+    }
+    list.innerHTML = ui.news.map(item => `<article class="panel radar-card">
+      <div class="radar-card-head">
+        <div class="radar-badges"><span class="status">${escapeHTML(formatAge(item.ageHours))}</span>${item.coverageCount > 1 ? `<span class="outlier-badge">${Number(item.coverageCount)} outlets</span>` : ''}</div>
+        <strong class="radar-score">${Number(item.score || 0)}<span>/100</span></strong>
+      </div>
+      <h3>${escapeHTML(item.title)}</h3>
+      ${item.summary ? `<p class="radar-angle">${escapeHTML(item.summary)}</p>` : ''}
+      <div class="meta-line">${escapeHTML(item.publisher || '')}${item.publishedAt ? ` · ${escapeHTML(item.publishedAt.slice(0, 10))}` : ''} · <a class="source-link" href="${escapeHTML(item.url)}" target="_blank" rel="noopener noreferrer">Source ↗</a></div>
+      <div class="radar-actions"><button type="button" class="button primary small" data-news-create="${escapeHTML(item.url)}">Create video from this</button></div>
+    </article>`).join('');
+  } catch (error) {
+    list.innerHTML = empty(`Could not load news: ${error.message}`);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Refresh feeds'; }
+  }
 }
 
 function selectOptions(options, selected) {
@@ -1280,6 +1330,13 @@ async function mutate(url, method, body, successMessage) {
 document.addEventListener('click', async event => {
   const nav = event.target.closest('[data-view]');
   if (nav) return switchView(nav.dataset.view);
+  const newsCreate = event.target.closest('[data-news-create]');
+  if (newsCreate) {
+    $('#generate-dialog').showModal();
+    $('#ingest-url-input').value = newsCreate.dataset.newsCreate;
+    $('#ingest-url-button').click();
+    return;
+  }
   const go = event.target.closest('[data-go]');
   if (go) return switchView(go.dataset.go);
   if (event.target.closest('[data-close]')) return event.target.closest('dialog').close();
@@ -2015,6 +2072,7 @@ function renderLocalizationPanel(item) {
 }
 
 $('#radar-filter')?.addEventListener('change', () => renderRadar(ui.state?.opportunities || []));
+$('#news-refresh-button')?.addEventListener('click', () => loadNews(true));
 
 $('#radar-scan-form')?.addEventListener('submit', async event => {
   event.preventDefault();
@@ -2286,6 +2344,6 @@ $('#api-key-button').addEventListener('click', () => {
 });
 
 const initialView = location.hash.slice(1);
-if (['overview', 'operator', 'pipeline', 'radar', 'calendar', 'analytics', 'engagement', 'readiness', 'settings'].includes(initialView)) switchView(initialView);
+if (['overview', 'operator', 'pipeline', 'radar', 'news', 'calendar', 'analytics', 'engagement', 'readiness', 'settings'].includes(initialView)) switchView(initialView);
 refreshDashboard();
 setInterval(() => refreshDashboard(true), 8000);

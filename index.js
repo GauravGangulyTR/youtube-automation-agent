@@ -30,6 +30,7 @@ const { DiscoverabilityService } = require('./utils/discoverability-service');
 const { listRecipes, applyRecipeToGeneration } = require('./utils/channel-recipes');
 const { listCaptionStyles, isValidCaptionStyle } = require('./utils/kinetic-captions-service');
 const { SourceIngestService } = require('./utils/source-ingest-service');
+const { NewsFeedService } = require('./utils/news-feed-service');
 const { ExportPackService } = require('./utils/export-pack-service');
 const { RunReceiptService } = require('./utils/run-receipt-service');
 const { FeedSimulatorService } = require('./utils/feed-simulator-service');
@@ -65,6 +66,7 @@ class YouTubeAutomationAgent {
     this.experiments = null;
     this.discoverability = null;
     this.sourceIngest = new SourceIngestService({ logger: this.logger });
+    this.newsFeeds = new NewsFeedService({ logger: this.logger });
     this.exportPack = null;
     this.receipts = null;
     this.feedSimulator = null;
@@ -140,7 +142,7 @@ class YouTubeAutomationAgent {
       const credentialsValid = await this.credentials.validateAll();
       this.readiness = new ProductionReadinessService(this.db, this.credentials);
       this.feedSimulator = new FeedSimulatorService(this.db, this.credentials, { logger: this.logger });
-      this.radar = new OpportunityRadarService(this.db, this.credentials, { logger: this.logger });
+      this.radar = new OpportunityRadarService(this.db, this.credentials, { logger: this.logger, newsFeeds: this.newsFeeds });
 
       const localGenReady = !credentialsValid && this.credentials.hasLocalGenerationReady();
       if (!credentialsValid && !localGenReady) {
@@ -230,6 +232,7 @@ class YouTubeAutomationAgent {
       publishing: new PublishingSchedulingAgent(this.db, this.credentials),
       analytics: new AnalyticsOptimizationAgent(this.db, this.credentials)
     };
+    this.agents.strategy.newsFeeds = this.newsFeeds;
 
     // Initialize each agent
     for (const [name, agent] of Object.entries(this.agents)) {
@@ -1430,6 +1433,23 @@ class YouTubeAutomationAgent {
         return res.json({ success: true, result: brief });
       } catch (error) {
         return res.status(error.status || 400).json({ success: false, error: error.message });
+      }
+    });
+
+    // ── News & updates (public RSS/Atom feeds) ───────────────────────────
+    this.app.get('/api/news', async (req, res) => {
+      try {
+        const historyRows = this.db?.getAllRows
+          ? await this.db.getAllRows('SELECT topic, title FROM content_history ORDER BY created_at DESC LIMIT 50').catch(() => [])
+          : [];
+        const result = await this.newsFeeds.getCandidates({
+          force: ['1', 'true'].includes(String(req.query.refresh || '').toLowerCase()),
+          limit: Number(req.query.limit || 40),
+          recentTopics: historyRows.map(row => `${row.topic || ''} ${row.title || ''}`.trim()).filter(Boolean)
+        });
+        return res.json({ success: true, result });
+      } catch (error) {
+        return res.status(500).json({ success: false, error: error.message });
       }
     });
 

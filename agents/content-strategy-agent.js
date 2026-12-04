@@ -9,6 +9,8 @@ class ContentStrategyAgent {
     this.trendingTopics = [];
     this.competitorData = [];
     this.contentCalendar = [];
+    this.newsFeeds = null;
+    this.newsTopics = [];
     this.aiTextService = new AITextService(credentials?.credentials || credentials || {});
   }
 
@@ -45,6 +47,31 @@ class ContentStrategyAgent {
     } catch (error) {
       this.logger.error('Error analyzing trends:', error);
     }
+    await this.refreshNewsTopics();
+  }
+
+  // Dated headlines from RSS/Atom feeds give planning fresher, citable topics
+  // than the model's training data or YouTube's most-popular chart alone.
+  async refreshNewsTopics(recentTopics = null) {
+    if (!this.newsFeeds) return this.newsTopics;
+    try {
+      const recent = recentTopics || (this.historicalPerformance || [])
+        .map(row => `${row.topic || ''} ${row.title || ''}`.trim())
+        .filter(Boolean);
+      const result = await this.newsFeeds.getCandidates({ recentTopics: recent, limit: 10 });
+      this.newsTopics = (result.candidates || []).map(item => ({
+        topic: item.topic,
+        score: item.score,
+        sources: ['news'],
+        publishedAt: item.publishedAt,
+        evidence: item.sources
+      }));
+      if (this.newsTopics.length) this.logger.info(`Loaded ${this.newsTopics.length} fresh news topics`);
+    } catch (error) {
+      this.logger.warn(`News feeds unavailable: ${error.message}`);
+      this.newsTopics = [];
+    }
+    return this.newsTopics;
   }
 
   async fetchYouTubeTrends() {
@@ -291,10 +318,11 @@ class ContentStrategyAgent {
     const approvedOpportunities = this.db.listContentOpportunities
       ? await this.db.listContentOpportunities({ status: 'approved', limit: 5 })
       : [];
-    const signals = this.trendingTopics.slice(0, 15).map(item => ({
+    const signals = [...this.trendingTopics.slice(0, 15), ...(this.newsTopics || []).slice(0, 8)].map(item => ({
       topic: item.topic,
       score: Number(item.score || 0),
       sources: [...new Set(item.sources || [])],
+      ...(item.publishedAt ? { publishedAt: item.publishedAt } : {}),
       evidence: item.evidence || []
     }));
     const opportunitySources = approvedOpportunities.flatMap(opp => opp.provenance || []).filter(source => source?.url);
@@ -305,6 +333,7 @@ class ContentStrategyAgent {
     const researchSources = [
       ...(signalSources.has('trending') ? ['YouTube most-popular videos'] : []),
       ...(signalSources.has('competitor') ? ['Configured competitor channels'] : []),
+      ...(signalSources.has('news') ? ['Fresh news/RSS feeds'] : []),
       ...(recentRows.length ? ['Channel content history'] : []),
       ...(approvedLearnings.length ? ['Operator-approved channel performance learnings'] : []),
       ...(approvedOpportunities.length ? ['Operator-approved Opportunity Radar topics'] : [])
@@ -366,10 +395,10 @@ Allowed source catalog: ${JSON.stringify(research.sourceCatalog)}
 Recent topics to avoid repeating: ${JSON.stringify(research.recentTopics)}
 Operator-approved performance learnings to apply: ${JSON.stringify(research.approvedLearnings)}
 
-Do not invent trend data, statistics, sources, URLs, or factual claims. Use only exact URLs from the supplied source catalog. Apply only the supplied approved learnings; pending or rejected recommendations are not authorized. Prefer evergreen topics when the supplied signals are weak. Learnings with category "audience_demand" are audience-requested topics mined from real comments on published videos; prefer planning a video that directly answers one when it fits the channel objective, and cite it in the rationale.`;
+Do not invent trend data, statistics, sources, URLs, or factual claims. Use only exact URLs from the supplied source catalog. Apply only the supplied approved learnings; pending or rejected recommendations are not authorized. Prefer evergreen topics when the supplied signals are weak. Signals whose sources include "news" are dated headlines from public feeds; when you plan one, keep its exact source URL in sourceUrls and frame it as a timely explainer without adding facts the source does not support.${this.aiTextService.searchGroundingEnabled ? ' You may use Google Search to check that news signals are still current, but still cite only URLs from the supplied source catalog.' : ''} Learnings with category "audience_demand" are audience-requested topics mined from real comments on published videos; prefer planning a video that directly answers one when it fits the channel objective, and cite it in the rationale.`;
 
     try {
-      const response = await this.aiTextService.generateText(prompt, { maxTokens: 1800, temperature: 0.65 });
+      const response = await this.aiTextService.generateText(prompt, { maxTokens: 1800, temperature: 0.65, grounding: true });
       const parsed = this.parseAIJsonResponse(response);
       return Array.isArray(parsed) ? parsed : Array.isArray(parsed.plan) ? parsed.plan : [];
     } catch (error) {

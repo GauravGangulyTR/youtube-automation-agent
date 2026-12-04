@@ -55,6 +55,7 @@ class OpportunityRadarService {
     this.cacheTtlMs = Number(options.cacheTtlMs || DEFAULT_CACHE_TTL_MS);
     this.maxCompetitorChannels = Number(options.maxCompetitorChannels || 5);
     this.youtubeClientOverride = options.youtubeClient || null;
+    this.newsFeeds = options.newsFeeds || null;
     this.lastScanAt = null;
     this.lastScanSummary = null;
   }
@@ -83,6 +84,10 @@ class OpportunityRadarService {
       signals.audienceRequestCount = candidate.requestCount;
     } else if (Number.isFinite(candidate.views) && candidate.views > 0) {
       demand = Math.round(clamp(30 + Math.log10(Math.max(10, candidate.views)) * 12));
+    } else if (Number.isFinite(candidate.coverageCount) && candidate.coverageCount > 0) {
+      // Independent outlets covering the same story within the news window.
+      demand = Math.round(clamp(35 + candidate.coverageCount * 15));
+      signals.newsCoverageCount = candidate.coverageCount;
     } else {
       missingSignals.push('demand_evidence');
     }
@@ -385,6 +390,56 @@ class OpportunityRadarService {
     return { opportunities: found, skippedReason: null };
   }
 
+  async scanNews(context = {}) {
+    if (!this.newsFeeds) return { opportunities: [], skippedReason: null };
+    if (this.newsFeeds.enabled === false) {
+      return { opportunities: [], skippedReason: 'News feeds disabled (NEWS_FEEDS_ENABLED=false)' };
+    }
+    let result;
+    try {
+      result = await this.newsFeeds.getCandidates({ recentTopics: context.recentTopics || [], limit: 15 });
+    } catch (error) {
+      return { opportunities: [], skippedReason: `News feeds unavailable: ${error.message}` };
+    }
+    const opportunities = (result.candidates || []).map(item => {
+      const scored = this.scoreCandidate({
+        topic: item.topic,
+        sourceType: 'news',
+        coverageCount: item.coverageCount,
+        publishedAt: item.publishedAt,
+        signals: { publisher: item.publisher, newsScore: item.score }
+      }, context);
+      return {
+        fingerprint: makeFingerprint('news', item.url),
+        topic: item.topic,
+        angle: item.summary
+          ? `Fresh story from ${item.publisher}: ${item.summary.slice(0, 220)}`
+          : `Fresh story from ${item.publisher}.`,
+        sourceType: 'news',
+        sourceUrl: item.url,
+        sourceTitle: item.title,
+        channelName: item.publisher,
+        outlierMultiplier: null,
+        views: null,
+        channelMedianViews: null,
+        velocityViewsPerDay: null,
+        ...scored,
+        provenance: item.sources.map(source => ({
+          title: source.title,
+          url: source.url,
+          sourceType: 'article',
+          publisher: source.publisher,
+          publishedAt: source.publishedAt,
+          notes: `Published in the ${source.publisher} feed${source.publishedAt ? ` on ${source.publishedAt.slice(0, 10)}` : ''}.`
+        }))
+      };
+    });
+    const skippedReason = !opportunities.length && result.errors?.length === (result.feeds || []).length && result.errors?.length
+      ? 'All configured news feeds failed to load'
+      : null;
+    return { opportunities, skippedReason };
+  }
+
   async scan(options = {}) {
     if (!options.force && this.lastScanAt && (Date.now() - this.lastScanAt) < this.cacheTtlMs && !options.query) {
       const cached = await this.listOpportunities({ limit: options.limit || 50 });
@@ -430,6 +485,11 @@ class OpportunityRadarService {
       if (searchResult.skippedReason) skippedSources.push({ source: 'search_trend', reason: searchResult.skippedReason });
       discovered.push(...searchResult.opportunities);
     }
+
+    // 4. Fresh news / RSS feeds
+    const newsResult = await this.scanNews(context);
+    if (newsResult.skippedReason) skippedSources.push({ source: 'news', reason: newsResult.skippedReason });
+    discovered.push(...newsResult.opportunities);
 
     // Never persist simulated evidence
     const persisted = [];
