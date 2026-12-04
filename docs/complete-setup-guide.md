@@ -152,6 +152,7 @@ npm test
 
 1. **Gemini** — go to [aistudio.google.com/apikey](https://aistudio.google.com/apikey), sign in with a Google account, click **Create API key**, and copy it.
 2. **Pexels** — go to [pexels.com/api](https://www.pexels.com/api/), create a free account, request an API key, and copy it.
+   - **If Pexels key requests are paused**, use **Pixabay** instead (also free): create an account at [pixabay.com](https://pixabay.com/), open [pixabay.com/api/docs](https://pixabay.com/api/docs/) while logged in, and copy the key shown under *Parameters → key*. Put it in `.env` as `PIXABAY_API_KEY=...` and leave `PEXELS_API_KEY` out. You can also set both; Pixabay is then used whenever Pexels finds nothing.
 
 Now run the setup wizard inside the agent folder:
 
@@ -288,6 +289,8 @@ TARGET_AUDIENCE=Curious viewers 13-45 worldwide who love space, physics and mind
 
 # --- Visuals: free stock footage with slow zooms ---
 PEXELS_API_KEY=paste-your-pexels-key
+# or, if you couldn't get a Pexels key:
+# PIXABAY_API_KEY=paste-your-pixabay-key
 VISUAL_SOURCE=stock
 VIDEO_MOTION_EFFECT=kenburns
 VIDEO_PROVIDER=slideshow
@@ -500,7 +503,7 @@ Your `.env`, videos, and database are not touched by updates. To update Chatterb
 | Voice doesn't sound like me | Re-record the sample (quieter room, closer mic, more expressive). Keep 10–20 s. |
 | Voice changes between videos | Set `LOCAL_TTS_SEED` and keep the same reference file; save defaults in the Chatterbox UI. |
 | `429` / `RESOURCE_EXHAUSTED` | Per-minute limits are retried automatically. A daily limit means wait for the reset (about 1:30 PM IST), or switch to Ollama. |
-| Slides are plain coloured backgrounds | `PEXELS_API_KEY` missing or wrong. |
+| Slides are plain coloured backgrounds | `PEXELS_API_KEY` (or `PIXABAY_API_KEY`) missing or wrong. |
 | News view shows a feed warning | That feed is temporarily down or blocked; others still load. Remove it from `NEWS_FEEDS` if it keeps failing. |
 | Missing `sqlite3` binding after updating Node | `npm rebuild sqlite3`. |
 | Dashboard won't open | Check the agent window for errors; make sure nothing else uses port 3456. |
