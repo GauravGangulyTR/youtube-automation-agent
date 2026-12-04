@@ -190,7 +190,7 @@ If you instead see the older setup menu, answer its extra prompts like this:
 | Preferred posting time | `04:30` (about 6 PM US Eastern) |
 | Select your preferred Text-to-Speech service | **Skip TTS Setup** (your own voice is set in `.env`, section 10) |
 
-The wizard writes your settings to the `.env` file. Never share or upload `.env`; it holds your keys.
+The wizard creates a short `.env` file in the agent folder and saves your API key and channel answers in `config\credentials.json`. Never share or upload either file; they hold your keys.
 
 ---
 
@@ -305,7 +305,9 @@ cd $HOME\Documents\youtube-automation-agent
 notepad .env
 ```
 
-The walkthrough already added your Gemini key. Add or change these lines:
+The walkthrough created a short `.env` (your Gemini key itself is stored in `config\credentials.json`, so you won't see it in `.env`). If Notepad says the file doesn't exist, choose **Yes** to create it. In File Explorer, `.env` shows up with no name before the dot, or as type "ENV File"; turn on **View → Show → File name extensions** to see it clearly.
+
+Add or change these lines:
 
 ```env
 # --- Channel ---
