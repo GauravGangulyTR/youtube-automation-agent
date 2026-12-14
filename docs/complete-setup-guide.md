@@ -33,8 +33,9 @@ It assumes this hardware (any similar laptop works):
 15. [Daily and weekly routine](#15-daily-and-weekly-routine)
 16. [Optional: Ollama as an offline backup](#16-optional-ollama-as-an-offline-backup)
 17. [Updating](#17-updating)
-18. [Troubleshooting](#18-troubleshooting)
-19. [Rules and good practice](#19-rules-and-good-practice)
+18. [Getting a real video on the free stack](#18-getting-a-real-video-on-the-free-stack-december-2026-update)
+19. [Troubleshooting](#19-troubleshooting)
+20. [Rules and good practice](#20-rules-and-good-practice)
 
 ---
 
@@ -536,7 +537,122 @@ npm ci
 
 Your `.env`, videos, and database are not touched by updates. To update Chatterbox, run `git pull` in its folder and start it with `.\start.bat`.
 
-## 18. Troubleshooting
+## 18. Getting a real video on the free stack (December 2026 update)
+
+If your first run ended with a **PLACEHOLDER** video or a failed thumbnail, this section fixes it. It explains the update, the recommended settings, and how to try again.
+
+### Step 1 — Update your install
+
+Stop the agent first (press `Ctrl + C` in its window). Then, in PowerShell:
+
+```powershell
+cd D:\youtube-automation-agent      # or wherever you cloned it
+git pull origin master
+npm ci
+```
+
+- `git pull` downloads the fixes. Your `.env`, videos and database are kept.
+- `npm ci` reinstalls packages to match the update. Deprecation warnings are normal.
+- `npx playwright install chromium` is now **optional**. If it stalled for you before, skip it. Without Chromium, the agent draws slides and adds Ken Burns motion with FFmpeg alone.
+
+### Step 2 — Use the free-stack `.env` settings
+
+Open `.env` in the agent folder (Notepad is fine) and make sure these lines are present. Lines starting with `#` are optional.
+
+```ini
+# --- Visuals (free) ---
+VISUAL_SOURCE=stock
+PIXABAY_API_KEY=paste-your-pixabay-key
+NASA_IMAGES=auto
+STOCK_QUERY_HINT=space
+VIDEO_PROVIDER=slideshow
+VIDEO_MOTION_EFFECT=kenburns
+# SLIDESHOW_RENDERER=ffmpeg
+# IMAGE_SEGMENT_SECONDS=8
+
+# --- Narration in your own voice (Chatterbox) ---
+TTS_PROVIDER=local
+LOCAL_TTS_URL=http://127.0.0.1:8004/v1
+LOCAL_TTS_VOICE=my_voice.wav
+LOCAL_TTS_MODEL=chatterbox
+```
+
+| Setting | What it does |
+| --- | --- |
+| `VISUAL_SOURCE=stock` | Uses free stock photos and clips instead of AI images, and skips the paid Gemini image call completely. |
+| `PIXABAY_API_KEY` | Your free Pixabay key. Use `PEXELS_API_KEY` instead (or as well) if you have one. |
+| `NASA_IMAGES=auto` | Adds real NASA photos (free, no key) for space topics. `true` = always, `false` = off. |
+| `STOCK_QUERY_HINT=space` | Keeps stock searches on space imagery, so "a train to the stars" gets stars, not a bullet train. Leave it empty to auto-detect from the topic. |
+| `VIDEO_PROVIDER=slideshow` | Builds the video locally from photos, clips and your narration. Free; no paid video AI. |
+| `VIDEO_MOTION_EFFECT=kenburns` | Slow zoom and pan on every photo so the video never looks static. `static` turns it off. |
+| `SLIDESHOW_RENDERER` | `auto` (default) uses Chromium if installed, otherwise FFmpeg. `ffmpeg` always skips the browser. |
+| `IMAGE_SEGMENT_SECONDS` | The longest a photo stays on screen (default 8). Lower values such as 6 feel faster-paced. |
+| `TTS_PROVIDER=local` | Sends narration to your local voice server instead of a paid one. |
+| `LOCAL_TTS_URL` | Address of Chatterbox. Keep it as shown. |
+| `LOCAL_TTS_VOICE` | The name of your voice sample in Chatterbox's `reference_audio` folder. Case-sensitive. |
+| `LOCAL_TTS_MODEL=chatterbox` | Labels the voice engine in the logs. It is set automatically when the voice is a `.wav` file. |
+
+Save the file and start the agent again (`npm start`).
+
+### Step 3 — Understand thumbnails (why AI thumbnails failed)
+
+Gemini's **image** models (such as `gemini-3.1-flash-image`) are **not included in the free tier**. A free key answers with `429 RESOURCE_EXHAUSTED … limit: 0`, which means your key has zero image quota, not that you sent too many requests. Waiting won't help; only a billing-enabled key would.
+
+The agent now handles this for you:
+
+1. If `VISUAL_SOURCE=stock` is set, it doesn't try Gemini images at all.
+2. Otherwise it tries once. After the first `limit: 0` answer it stops calling Gemini for images until you restart the agent.
+3. It then builds a **free 1280×720 thumbnail**: it picks the best stock or NASA photo for the title, darkens the left side, and writes the title in big white and yellow capital letters with a black outline. If no photo is found, it uses a deep-space gradient background.
+4. A placeholder thumbnail is never uploaded. A thumbnail problem never turns your video into a placeholder.
+
+You can replace the thumbnail in YouTube Studio any time. A custom one made in Canva often gets more clicks.
+
+### Step 4 — Make sure Chatterbox uses your GPU
+
+Narration should take well under a minute per chunk on the RTX 4050. If each chunk takes **several minutes**, Chatterbox is running on the CPU. Check:
+
+1. **Run this command** in the Chatterbox folder (with Chatterbox stopped):
+
+   ```powershell
+   cd $HOME\Documents\Chatterbox-TTS-Server
+   .\python_embedded\python.exe -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+   ```
+
+   Expected output:
+
+   ```text
+   True NVIDIA GeForce RTX 4050 Laptop GPU
+   ```
+
+   If you see `False`, or an error, the CPU version of PyTorch was installed. Update your NVIDIA driver (GeForce Experience or nvidia.com), delete the Chatterbox folder, clone it again, and choose **NVIDIA GPU (CUDA)** when `start.bat` asks.
+2. **Check `config.yaml`** in the Chatterbox folder. Find the `device` setting (under `tts_engine`) and make sure it says `auto` or `cuda`, not `cpu`. Save and restart Chatterbox.
+3. **Watch the console** when Chatterbox starts. It should mention `cuda`. While a video is being narrated, Task Manager → Performance → GPU should show activity.
+
+The agent's log shows each chunk as it runs, for example `Local TTS chunk 2/4 done in 38.2s`, so you can see the speed straight away.
+
+### Step 5 — Re-run the failed video
+
+1. Start **Chatterbox** (`.\start.bat`) and wait for the web UI at http://127.0.0.1:8004.
+2. Start the agent (`npm start`) and open the dashboard.
+3. Open **Pipeline** and click the failed video.
+4. Click **Regenerate**. This runs the whole production again with the new code and settings. To redo just one part, use **Regenerate scene** or **Regenerate narration only** on that scene.
+5. Or click **+ Create video** and enter the same topic again.
+6. When it finishes, the video should no longer show a PLACEHOLDER warning. Watch it, then **Approve & schedule** or download the MP4 from `data\videos\`.
+
+### Errors you may have seen
+
+| Error in the log | What it means | Fix |
+| --- | --- | --- |
+| `429 RESOURCE_EXHAUSTED` … `limit: 0` (image or thumbnail) | Your free Gemini key has no image quota. | Nothing to fix. The agent now uses free stock/NASA thumbnails. Set `VISUAL_SOURCE=stock` to skip the attempt. |
+| `429` on **text** (script) generation | You hit the free per-minute or daily text limit. | Per-minute limits retry automatically. A daily limit resets at about 1:30 PM IST; make 1–2 videos per day. |
+| FFmpeg `Input link in0:v0 parameters (size 1920x1080, SAR …) do not match` | Stock photos and clips of different shapes couldn't be joined. | Fixed in this update (`git pull`). Every clip and photo is now cropped to 1920×1080 first. |
+| `browserType.launch: Executable doesn't exist … headless_shell` | Playwright's Chromium isn't installed. | No longer needed: the agent switches to FFmpeg slides. Or set `SLIDESHOW_RENDERER=ffmpeg` to skip it entirely. |
+| `PLACEHOLDER assets` / video marked simulated | A step couldn't produce real media, so the agent used a stand-in that can't be approved or uploaded. | After updating, read the earlier lines of the log to see which step failed (usually one of the errors above). Fix it, then **Regenerate**. |
+| `getaddrinfo ENOTFOUND youtube.googleapis.com` or `fetch failed` | The laptop couldn't reach the internet or Google at that moment (Wi-Fi drop, VPN, firewall, DNS). | Check your connection; turn the VPN off or on; try again. YouTube connection is optional. Videos still render without it, and only upload or analytics steps need it. |
+| Narration chunk takes 3+ minutes | Chatterbox is running on the CPU. | Follow Step 4. Also close Ollama, games and heavy browser tabs. |
+| Photos don't match the topic | Search words were too generic. | Set `STOCK_QUERY_HINT=space` and `NASA_IMAGES=auto`. |
+
+## 19. Troubleshooting
 
 | Problem | Fix |
 | --- | --- |
@@ -553,7 +669,7 @@ Your `.env`, videos, and database are not touched by updates. To update Chatterb
 | Dashboard won't open | Check the agent window for errors; make sure nothing else uses port 3456. |
 | YouTube sign-in `Error 403: access_denied` | Add your channel's Google account as a test user (section 14). |
 
-## 19. Rules and good practice
+## 20. Rules and good practice
 
 - **Use only your own voice** (or one you have written permission to use).
 - **Use only media you have the rights to.** Pexels is free to use; background music must be royalty-free (for example the YouTube Audio Library).
