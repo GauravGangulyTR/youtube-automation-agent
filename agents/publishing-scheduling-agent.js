@@ -244,9 +244,10 @@ class PublishingSchedulingAgent {
     scheduleEntry.error = null;
     await this.db.updateScheduleEntry(scheduleEntry);
     
-    // Upload thumbnail
-    if (metadata.thumbnail && metadata.thumbnail.path) {
-      await this.uploadThumbnail(videoId, metadata.thumbnail.path);
+    // Upload thumbnail (never a simulated placeholder; YouTube then auto-picks a frame)
+    const thumbPath = metadata.thumbnail?.path;
+    if (thumbPath && !metadata.thumbnail.simulated && !/\.(info|placeholder)$/i.test(thumbPath)) {
+      await this.uploadThumbnail(videoId, thumbPath);
     }
     
     // Upload captions

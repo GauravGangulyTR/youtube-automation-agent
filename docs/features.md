@@ -46,7 +46,7 @@ Autonomous Operator runs preserve their research and editorial plan, so **Resume
 
 ## AI video generation
 
-Local slideshow rendering is the default, so upgrading does not start paid video requests. The slideshow is rendered in headless Chromium (install it once with `npx playwright install chromium`) and assembled with FFmpeg. Generated images fill each slide; slides without an image use a gradient background.
+Local slideshow rendering is the default, so upgrading does not start paid video requests. When Chromium is installed (`npx playwright install chromium`), slides are rendered as HTML in headless Chromium; otherwise (or with `SLIDESHOW_RENDERER=ffmpeg`) they are drawn with sharp and animated with FFmpeg Ken Burns motion, so a real MP4 is produced either way. Generated or stock images fill each slide; slides without an image use a gradient background.
 
 To generate real clips, choose a provider in **Channel setup**, set a paid-seconds cap, then run the separately opted-in paid video readiness probe. The supported providers and their clip limits are listed in [AI providers](providers.md#video).
 

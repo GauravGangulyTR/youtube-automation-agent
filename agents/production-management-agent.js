@@ -218,11 +218,23 @@ class ProductionManagementAgent {
     return ttsText;
   }
 
+  // Topic + channel niche, used to keep stock searches on-topic (a space video
+  // about a "train to the stars" should get space imagery, not a bullet train).
+  buildVisualContext(script = {}, profile = {}) {
+    return [script.title, profile.channel_name, profile.goal, profile.niche, profile.target_audience]
+      .filter(value => typeof value === 'string' && value.trim())
+      .join(' ')
+      .slice(0, 400);
+  }
+
   async processThumbnail(thumbnail, script) {
     try {
       // Try to generate AI thumbnail first
       const thumbnailScript = thumbnail.script || script || { title: thumbnail.title || 'Untitled Video' };
-      const aiThumbnail = await this.aiVideoGenerator.generateThumbnail(thumbnailScript, 'ethereal');
+      const profile = await Promise.resolve(this.db.getChannelProfile?.()).catch(() => ({})) || {};
+      const aiThumbnail = await this.aiVideoGenerator.generateThumbnail(thumbnailScript, 'ethereal', {
+        context: this.buildVisualContext(thumbnailScript, profile)
+      });
 
       // generateThumbnail returns a simulated placeholder instead of throwing when
       // no image provider works; the designer's real image beats that placeholder.
@@ -316,9 +328,11 @@ class ProductionManagementAgent {
       const visualAssets = [];
       const profile = await this.db.getChannelProfile?.() || {};
       const visualStyle = profile.visual_style || 'ethereal';
+      const context = this.buildVisualContext(script, profile);
+      productionData.visualContext = context;
       
       for (const prompt of visualPrompts) {
-        const assets = await this.aiVideoGenerator.generateVisualAssets(prompt, visualStyle, 1);
+        const assets = await this.aiVideoGenerator.generateVisualAssets(prompt, visualStyle, 1, { context });
         visualAssets.push(...assets);
       }
       
@@ -597,7 +611,8 @@ class ProductionManagementAgent {
         {
           jobId: productionData.jobId,
           productionId: productionData.id,
-          estimatedDuration: productionData.estimatedDuration
+          estimatedDuration: productionData.estimatedDuration,
+          visualContext: productionData.visualContext || productionData.script?.title
         }
       );
 

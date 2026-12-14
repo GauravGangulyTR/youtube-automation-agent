@@ -9,18 +9,70 @@ const STOP_WORDS = new Set([
   'will', 'would', 'could', 'should', 'been', 'being', 'more', 'most', 'some',
   'very', 'just', 'like', 'make', 'made', 'over', 'under', 'only', 'also',
   'scene', 'cinematic', 'shot', 'camera', 'movement', 'captions', 'screen', 'text',
-  'explanatory', 'b-roll', 'natural', 'motion', 'coherent', 'lighting', 'opening'
+  'explanatory', 'b-roll', 'roll', 'natural', 'motion', 'coherent', 'lighting', 'opening',
+  // Script-title filler that drags searches toward unrelated stock photos
+  'you', 'yours', 'our', 'are', 'was', 'were', 'can', 'did', 'does', 'how', 'why', 'who',
+  'not', 'all', 'any', 'out', 'its', 'then', 'than', 'they', 'them', 'one', 'got', 'get',
+  'happen', 'happens', 'happened', 'really', 'actually', 'ever', 'imagine', 'explained',
+  'rode', 'ride', 'riding', 'went', 'goes', 'going', 'took', 'take', 'thing', 'things',
+  'section', 'part', 'introduction', 'intro', 'conclusion', 'hook', 'relevant', 'visual',
+  'clear', 'storytelling', 'supporting', 'video', 'topic', 'near', 'truth', 'secret'
 ]);
 
-function extractSearchQuery(prompt = '', fallback = 'technology workspace') {
+// Niche hints bias stock searches toward the channel's subject, so a space video
+// about a "light-speed train" searches for spaceflight instead of bullet trains.
+const NICHE_HINTS = [
+  {
+    niche: 'space',
+    hint: 'space',
+    pattern: /\b(space|planet\w*|star|stars|galax\w*|universe|cosm\w*|orbit\w*|astro\w*|nasa|mars|moon|lunar|solar|black hole|nebula\w*|asteroid\w*|comet\w*|light.?speed|light.?years?|interstellar|spacecraft|rocket\w*|telescope|exoplanet\w*|supernova\w*)\b/i
+  },
+  { niche: 'ocean', hint: 'ocean', pattern: /\b(ocean\w*|sea|deep sea|marine|underwater|reef\w*|whale\w*)\b/i },
+  { niche: 'earth', hint: 'earth', pattern: /\b(volcan\w*|earthquake\w*|tectonic|climate|weather|glacier\w*)\b/i }
+];
+
+function detectVisualNiche(text = '') {
+  const override = String(process.env.STOCK_QUERY_HINT || '').trim().toLowerCase();
+  if (override) return { niche: override, hint: override };
+  const value = String(text || '');
+  return NICHE_HINTS.find(entry => entry.pattern.test(value)) || null;
+}
+
+function extractSearchQuery(prompt = '', fallback = 'technology workspace', maxWords = 4) {
   const words = String(prompt || '')
     .toLowerCase()
     .replace(/[^a-z0-9\s-]/g, ' ')
-    .split(/\s+/)
+    .split(/[\s-]+/)
     .filter(word => word.length >= 3 && !STOP_WORDS.has(word));
 
-  const unique = [...new Set(words)].slice(0, 4);
+  const unique = [...new Set(words)].slice(0, maxWords);
   return unique.join(' ') || fallback;
+}
+
+// Ordered search queries for one scene: niche-biased scene keywords, plain scene
+// keywords, then topic-level keywords. The first query with results wins.
+function buildSearchQueries(prompt = '', context = '') {
+  const niche = detectVisualNiche(`${prompt} ${context}`);
+  const scene = extractSearchQuery(prompt, '', niche ? 2 : 3);
+  const topic = extractSearchQuery(context, '', 2);
+  const queries = [];
+  const add = value => {
+    const query = String(value || '').trim().replace(/\s+/g, ' ');
+    if (query && !queries.includes(query)) queries.push(query);
+  };
+  if (niche) {
+    if (scene) add(scene.split(' ').includes(niche.hint) ? scene : `${scene} ${niche.hint}`);
+    if (topic) add(topic.split(' ').includes(niche.hint) ? topic : `${topic} ${niche.hint}`);
+  }
+  add(scene);
+  add(topic);
+  if (niche) add(niche.hint);
+  if (!queries.length) add('technology workspace');
+  return { queries, niche: niche?.niche || null };
+}
+
+function isPortrait(item) {
+  return Number(item?.height) > Number(item?.width) && Number(item?.width) > 0;
 }
 
 class StockBRollService {
@@ -28,20 +80,63 @@ class StockBRollService {
     const resolved = credentials?.credentials || credentials || {};
     this.pexelsApiKey = options.pexelsApiKey || resolved.pexels?.apiKey || process.env.PEXELS_API_KEY || null;
     this.pixabayApiKey = options.pixabayApiKey || resolved.pixabay?.apiKey || process.env.PIXABAY_API_KEY || null;
+    // NASA Image and Video Library needs no key. 'auto' uses it for space topics.
+    this.nasaMode = String(options.nasaImages ?? process.env.NASA_IMAGES ?? 'auto').toLowerCase();
     this.cacheDir = options.cacheDir || path.join(__dirname, '..', 'data', 'stock-cache');
     this.fetchImpl = options.fetchImpl || globalThis.fetch;
     this.logger = options.logger || new Logger('StockBRoll');
   }
 
   isAvailable() {
-    return Boolean(this.pexelsApiKey || this.pixabayApiKey);
+    return Boolean(this.pexelsApiKey || this.pixabayApiKey || this.nasaMode === 'true');
+  }
+
+  // Keyless NASA imagery can serve space-topic photos even with no stock key.
+  isAvailableFor({ mediaType = 'video', text = '' } = {}) {
+    if (this.isAvailable()) return true;
+    return this.useNasaFor(detectVisualNiche(text)?.niche, mediaType);
   }
 
   configuredProviders() {
     const providers = [];
+    if (this.nasaMode !== 'false') providers.push('nasa');
     if (this.pexelsApiKey) providers.push('pexels');
     if (this.pixabayApiKey) providers.push('pixabay');
     return providers;
+  }
+
+  useNasaFor(niche, mediaType) {
+    if (mediaType !== 'photo' || this.nasaMode === 'false') return false;
+    return this.nasaMode === 'true' || niche === 'space';
+  }
+
+  async searchNasa(query, { perPage = 4 } = {}) {
+    const endpoint = `https://images-api.nasa.gov/search?q=${encodeURIComponent(query)}&media_type=image&page_size=${Math.max(4, perPage * 2)}`;
+    const response = await this.fetchImpl(endpoint);
+    if (!response.ok) throw new Error(`NASA image search failed (${response.status})`);
+    const payload = await response.json();
+    return (payload.collection?.items || []).map(item => {
+      const data = item.data?.[0] || {};
+      const preview = item.links?.find(link => /\.jpe?g$/i.test(link.href || ''))?.href;
+      if (!data.nasa_id || !preview) return null;
+      const base = preview.replace(/~[a-z]+\.jpe?g$/i, '');
+      return {
+        provider: 'nasa',
+        mediaType: 'image',
+        externalId: data.nasa_id,
+        // Not every asset has every size; downloadAsset tries these in order.
+        downloadUrls: [`${base}~large.jpg`, `${base}~medium.jpg`, `${base}~orig.jpg`, preview],
+        downloadUrl: `${base}~large.jpg`,
+        sourceUrl: `https://images.nasa.gov/details/${encodeURIComponent(data.nasa_id)}`,
+        creator: data.secondary_creator || data.photographer || data.center || 'NASA',
+        creatorUrl: 'https://images.nasa.gov',
+        license: 'NASA media (generally not copyrighted; follow NASA media usage guidelines, no endorsement implied, check third-party credits)',
+        title: data.title || null,
+        width: null,
+        height: null,
+        duration: null
+      };
+    }).filter(Boolean).slice(0, perPage * 2);
   }
 
   async searchPexels(query, { mediaType = 'video', orientation = 'landscape', perPage = 3 } = {}) {
@@ -143,35 +238,41 @@ class StockBRollService {
     }).filter(Boolean);
   }
 
+  async searchProviders(query, options, niche) {
+    const providers = [];
+    if (this.useNasaFor(niche, options.mediaType)) providers.push(['NASA', () => this.searchNasa(query, options)]);
+    if (this.pexelsApiKey) providers.push(['Pexels', () => this.searchPexels(query, options)]);
+    if (this.pixabayApiKey) providers.push(['Pixabay', () => this.searchPixabay(query, options)]);
+    for (const [name, run] of providers) {
+      try {
+        let results = await run();
+        // Pixabay videos have no orientation filter; a vertical phone clip
+        // cropped into a 16:9 frame looks broken, so drop them for landscape.
+        if (options.orientation === 'landscape') results = results.filter(item => !isPortrait(item));
+        if (results.length) return results;
+      } catch (error) {
+        this.logger.warn(`${name} stock search failed: ${error.message}`);
+      }
+    }
+    return [];
+  }
+
   async search(prompt, options = {}) {
-    const query = extractSearchQuery(prompt);
-    const results = [];
-
-    if (this.pexelsApiKey) {
-      try {
-        results.push(...await this.searchPexels(query, options));
-      } catch (error) {
-        this.logger.warn(`Pexels stock search failed: ${error.message}`);
-      }
+    const { queries, niche } = buildSearchQueries(prompt, options.context || '');
+    for (const query of queries) {
+      const results = await this.searchProviders(query, options, niche);
+      if (results.length) return { query, results, niche };
     }
-
-    if (!results.length && this.pixabayApiKey) {
-      try {
-        results.push(...await this.searchPixabay(query, options));
-      } catch (error) {
-        this.logger.warn(`Pixabay stock search failed: ${error.message}`);
-      }
-    }
-
-    return { query, results };
+    return { query: queries[0], results: [], niche };
   }
 
   async downloadAsset(asset) {
-    if (!asset?.downloadUrl) throw new Error('Stock asset is missing a downloadUrl');
+    const urls = [...new Set([...(asset?.downloadUrls || []), asset?.downloadUrl].filter(Boolean))];
+    if (!urls.length) throw new Error('Stock asset is missing a downloadUrl');
     await fs.mkdir(this.cacheDir, { recursive: true });
     const ext = asset.mediaType === 'video' ? '.mp4' : '.jpg';
-    const hash = crypto.createHash('sha1').update(`${asset.provider}:${asset.externalId}:${asset.downloadUrl}`).digest('hex').slice(0, 14);
-    const localPath = path.join(this.cacheDir, `${asset.provider}_${asset.externalId}_${hash}${ext}`);
+    const hash = crypto.createHash('sha1').update(`${asset.provider}:${asset.externalId}:${urls[0]}`).digest('hex').slice(0, 14);
+    const localPath = path.join(this.cacheDir, `${asset.provider}_${String(asset.externalId).replace(/[^\w.-]/g, '_')}_${hash}${ext}`);
 
     try {
       const stat = await fs.stat(localPath);
@@ -182,33 +283,39 @@ class StockBRollService {
       // Cache miss; fetch below
     }
 
-    const response = await this.fetchImpl(asset.downloadUrl);
-    if (!response.ok) {
-      throw new Error(`Failed to download stock ${asset.mediaType} (${response.status})`);
+    let lastError = null;
+    for (const url of urls) {
+      try {
+        const response = await this.fetchImpl(url);
+        if (!response.ok) throw new Error(`Failed to download stock ${asset.mediaType} (${response.status})`);
+        const buffer = Buffer.from(await response.arrayBuffer());
+        if (buffer.length < 512) throw new Error(`Downloaded stock ${asset.mediaType} was empty or truncated`);
+        await fs.writeFile(localPath, buffer);
+        return { ...asset, downloadUrl: url, localPath, cached: false };
+      } catch (error) {
+        lastError = error;
+      }
     }
-    const buffer = Buffer.from(await response.arrayBuffer());
-    if (buffer.length < 512) {
-      throw new Error(`Downloaded stock ${asset.mediaType} was empty or truncated`);
-    }
-    await fs.writeFile(localPath, buffer);
-    return { ...asset, localPath, cached: false };
+    throw lastError;
   }
 
   async fetchForScenes(prompts = [], options = {}) {
-    if (!this.isAvailable()) return [];
+    if (!this.isAvailableFor({ mediaType: options.mediaType, text: `${prompts.join(' ')} ${options.context || ''}` })) return [];
     const mediaType = options.mediaType || 'video';
     const orientation = options.orientation || 'landscape';
     const maxClips = Math.max(1, Number(options.maxClips || prompts.length || 4));
     const downloaded = [];
-    const seenIds = new Set();
+    const seenIds = options.seenIds || new Set();
+    const scenePrompts = prompts.length === 1 && maxClips > 1 ? Array(maxClips).fill(prompts[0]) : prompts.slice(0, maxClips);
 
-    for (const prompt of prompts.slice(0, maxClips)) {
+    for (const prompt of scenePrompts) {
       try {
-        const { query, results } = await this.search(prompt, { mediaType, orientation, perPage: 4 });
+        const { query, results } = await this.search(prompt, { mediaType, orientation, perPage: 4, context: options.context });
         const picked = results.find(item => !seenIds.has(`${item.provider}:${item.externalId}`)) || results[0];
         if (!picked) continue;
         seenIds.add(`${picked.provider}:${picked.externalId}`);
         const saved = await this.downloadAsset(picked);
+        const publisher = { pexels: 'Pexels', pixabay: 'Pixabay', nasa: 'NASA Image and Video Library' }[saved.provider] || saved.provider;
         downloaded.push({
           ...saved,
           query,
@@ -216,7 +323,7 @@ class StockBRollService {
             title: `${saved.provider.toUpperCase()} stock ${saved.mediaType} by ${saved.creator}`,
             url: saved.sourceUrl,
             sourceType: 'asset_license',
-            publisher: saved.provider === 'pexels' ? 'Pexels' : 'Pixabay',
+            publisher,
             notes: `${saved.license}. Asset ID: ${saved.externalId}. Query: "${query}".`
           }
         });
@@ -229,4 +336,4 @@ class StockBRollService {
   }
 }
 
-module.exports = { StockBRollService, extractSearchQuery };
+module.exports = { StockBRollService, extractSearchQuery, buildSearchQueries, detectVisualNiche };

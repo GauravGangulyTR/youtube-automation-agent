@@ -74,6 +74,7 @@ class SystemTest {
       { name: 'Kinetic Captions, Ken Burns & Auto-Ducked BGM', test: () => this.testKineticCaptionsAndMotion() },
       { name: 'Stock B-Roll & Channel Recipes', test: () => this.testStockBRollAndRecipes() },
       { name: 'Local LLM (Ollama/LM Studio) & Local TTS', test: () => this.testLocalStackProviders() },
+      { name: 'Free Stock Video Pipeline (SAR, NASA, FFmpeg Slideshow, Thumbnail)', test: () => this.testFreeStockVideoPipeline() },
       { name: 'News Feeds, Rate Limits, Grounding & Own-Voice TTS', test: () => this.testNewsAndFreeTierStack() },
       { name: 'URL/GitHub Ingest & Multi-Platform Export Pack', test: () => this.testSourceIngestAndExportPack() },
       { name: 'MCP Server Protocol & Tools', test: () => this.testMCPServer() },
@@ -4067,6 +4068,120 @@ class SystemTest {
     const strategy = applyRecipeToStrategy('ai-tech-digest', {});
     if (!applied.topic || applied.style !== 'story' || !strategy.contentPillars.length) {
       throw new Error('Channel recipe application returned incomplete parameters');
+    }
+  }
+
+  async testFreeStockVideoPipeline() {
+    const assert = require('assert');
+    const fs = require('fs').promises;
+    const os = require('os');
+    const sharp = require('sharp');
+    const { AIVideoGenerator, isNoQuotaError, geminiImageQuota, wrapWords } = require('./utils/ai-video-generator');
+    const { StockBRollService, buildSearchQueries } = require('./utils/stock-broll-service');
+    const { checkFFmpeg, getMediaDuration } = require('./utils/ffmpeg');
+    const savedEnv = { ...process.env };
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'yaa-free-'));
+
+    try {
+      // Stock queries for a space "What If" must stay in space, not on Earth trains.
+      const { queries, niche } = buildSearchQueries('What If You Rode a Near-Light-Speed Train to the Stars?', {});
+      assert.strictEqual(niche, 'space');
+      assert.ok(/space|galaxy|star|cosmos|nebula/i.test(queries[0]), `first query not space-biased: ${queries[0]}`);
+      assert.ok(!/\byou\b|\brode\b/i.test(queries.join(' ')), 'filler words leaked into stock queries');
+
+      // Keyless NASA search maps results and falls back across asset sizes.
+      const pngBuffer = await sharp({ create: { width: 64, height: 48, channels: 3, background: '#123' } }).jpeg().toBuffer();
+      const padded = Buffer.concat([pngBuffer, Buffer.alloc(1024)]);
+      const requested = [];
+      const fakeFetch = async (url) => {
+        requested.push(url);
+        if (url.startsWith('https://images-api.nasa.gov/search')) {
+          return { ok: true, json: async () => ({ collection: { items: [{
+            data: [{ nasa_id: 'PIA22835', title: 'Galaxy', center: 'JPL' }],
+            links: [{ href: 'https://images-assets.nasa.gov/image/PIA22835/PIA22835~small.jpg' }]
+          }] } }) };
+        }
+        if (/~large\.jpg$|~medium\.jpg$/.test(url)) return { ok: false, status: 403 };
+        return { ok: true, arrayBuffer: async () => padded };
+      };
+      const stock = new StockBRollService({}, { pexelsApiKey: null, pixabayApiKey: null, nasaImages: 'auto', cacheDir: dir, fetchImpl: fakeFetch, logger: this.logger });
+      assert.strictEqual(stock.isAvailable(), false);
+      assert.strictEqual(stock.isAvailableFor({ mediaType: 'photo', text: 'black hole near a star' }), true);
+      assert.strictEqual(stock.isAvailableFor({ mediaType: 'video', text: 'black hole near a star' }), false);
+      const photos = await stock.fetchForScenes(['a black hole swallowing a star'], { mediaType: 'photo', maxClips: 1 });
+      assert.strictEqual(photos.length, 1);
+      assert.strictEqual(photos[0].provider, 'nasa');
+      assert.ok(photos[0].downloadUrl.endsWith('~orig.jpg'), 'did not fall back past missing ~large/~medium sizes');
+      assert.ok(photos[0].provenanceSource.url.includes('images.nasa.gov/details/PIA22835'));
+
+      // Free-tier Gemini image quota errors disable Gemini images for the session.
+      assert.ok(isNoQuotaError(new Error('429 RESOURCE_EXHAUSTED ... limit: 0, model: gemini-3.1-flash-image')));
+      assert.ok(!isNoQuotaError(new Error('429 Too Many Requests, retry in 20s')));
+      geminiImageQuota.exhaustedReason = null;
+      const generator = new AIVideoGenerator({});
+      generator.gemini = {};
+      generator.openai = null;
+      generator.generateGeminiImage = async () => { throw new Error('429 RESOURCE_EXHAUSTED: Quota exceeded, limit: 0'); };
+      await assert.rejects(() => generator.generateImage('x', path.join(dir, 'a.png')));
+      assert.ok(geminiImageQuota.exhaustedReason, 'no-quota error was not cached');
+      assert.strictEqual(generator.hasImageProvider(), false);
+      geminiImageQuota.exhaustedReason = null;
+
+      // Thumbnail: AI unavailable -> stock photo + title text at 1280x720, never a placeholder.
+      process.env.VISUAL_SOURCE = 'stock';
+      const bg = path.join(dir, 'bg.jpg');
+      await sharp({ create: { width: 720, height: 1280, channels: 3, background: '#224' } }).jpeg().toFile(bg);
+      const thumb = await generator.generateThumbnail({ title: 'What If the Sun Vanished for 8 Minutes?' }, 'ethereal', { backgroundImage: bg });
+      assert.ok(!thumb.simulated, 'stock thumbnail fell back to a placeholder');
+      const meta = await sharp(thumb.path).metadata();
+      assert.deepStrictEqual([meta.width, meta.height], [1280, 720]);
+      await fs.unlink(thumb.path).catch(() => {});
+      assert.ok(wrapWords('one two three four five six seven', 9, 2).pop().endsWith('…'));
+
+      // Timeline: stills fill the narration in short segments interleaved with clips.
+      const plan = generator.planTimeline([{ path: 'a.mp4', duration: 10 }, { path: 'b.mp4', duration: 10 }], ['1.jpg', '2.jpg'], 60);
+      const planned = plan.reduce((sum, item) => sum + item.duration, 0);
+      assert.ok(Math.abs(planned - 60) < 0.01, `timeline ${planned}s != 60s`);
+      assert.ok(plan.filter(item => item.type === 'image').every(item => item.duration <= 8.01));
+      assert.strictEqual(plan[0].type, 'video');
+      assert.strictEqual(plan[1].type, 'image');
+
+      if (!(await checkFFmpeg())) {
+        this.logger.warn('FFmpeg unavailable — skipping mixed-SAR and FFmpeg slideshow renders');
+        return;
+      }
+
+      // Mixed sizes/SARs (incl. a vertical still) must concat cleanly.
+      const wide = path.join(dir, 'wide.png');
+      const tall = path.join(dir, 'tall.png');
+      await sharp({ create: { width: 2560, height: 1440, channels: 3, background: '#335' } }).png().toFile(wide);
+      await sharp({ create: { width: 720, height: 1280, channels: 3, background: '#533' } }).png().toFile(tall);
+      const timelinePath = path.join(dir, 'timeline.mp4');
+      await generator.renderMediaTimeline([
+        { type: 'image', path: wide, duration: 1 },
+        { type: 'image', path: tall, duration: 1, variant: 1 }
+      ], timelinePath, { motionEffect: 'kenburns' });
+      const timelineDuration = await getMediaDuration(timelinePath);
+      assert.ok(timelineDuration > 1.7 && timelineDuration < 2.3, `mixed timeline is ${timelineDuration}s`);
+
+      // Slideshow without Playwright produces a real MP4 with narration.
+      const audio = path.join(dir, 'narration.m4a');
+      const { runFFmpeg } = require('./utils/ffmpeg');
+      await runFFmpeg(['-y', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=4', '-c:a', 'aac', audio]);
+      process.env.IMAGE_SEGMENT_SECONDS = '4';
+      const slideshow = path.join(dir, 'slideshow.mp4');
+      const out = await generator.generateSlideshowVideo({
+        title: 'What If the Moon Disappeared?',
+        mainContent: { sections: [{ title: 'Tides', content: ['Tides would shrink. A lot.'] }] }
+      }, [wide], audio, slideshow, { slideshowRenderer: 'ffmpeg', motionEffect: 'static' });
+      assert.strictEqual(out, slideshow);
+      const slideshowDuration = await getMediaDuration(slideshow);
+      assert.ok(slideshowDuration > 3, `FFmpeg slideshow is only ${slideshowDuration}s`);
+    } finally {
+      for (const key of Object.keys(process.env)) if (!(key in savedEnv)) delete process.env[key];
+      Object.assign(process.env, savedEnv);
+      geminiImageQuota.exhaustedReason = null;
+      await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
     }
   }
 

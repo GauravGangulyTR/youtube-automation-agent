@@ -6,7 +6,10 @@ Most problems show up in the startup capability check (the `🔎 Capability chec
 | --- | --- |
 | `Missing credentials for: an AI provider` | Configure any one text provider with `npm run walkthrough` or `npm run credentials:setup`. OpenAI isn't required. |
 | Google sign-in shows `Error 403: access_denied` | Add your Google account as a test user under **Google Auth Platform → Audience**. While the app is in Testing mode, Google expires the sign-in after 7 days. |
-| No video is produced, or it's marked simulated | Read the ✗ lines in the startup capability check. Make sure you ran `npx playwright install chromium` and that FFmpeg is available (`npm install` fetches it, or set `FFMPEG_PATH`). |
+| No video is produced, or it's marked simulated | Read the ✗ lines in the startup capability check and make sure FFmpeg is available (`npm install` fetches it, or set `FFMPEG_PATH`). Chromium (`npx playwright install chromium`) is optional; without it slides render with FFmpeg only. |
+| FFmpeg error "parameters (size 1920x1080, SAR …) do not match" | Fixed: every clip and photo is now cropped to 1920x1080 with square pixels before joining. Run `git pull`. |
+| Thumbnail fails with `429 RESOURCE_EXHAUSTED` / `limit: 0` | Gemini image models have no free quota. The agent now skips them for the session and builds a free 1280x720 thumbnail from a stock or NASA photo with the title in bold text. Set `VISUAL_SOURCE=stock` to skip the attempt entirely. |
+| Stock photos don't match the topic (e.g. a train in a space video) | Stock searches are now biased toward the detected niche, and space topics use the free NASA image library (`NASA_IMAGES=auto`). Force a niche with `STOCK_QUERY_HINT=space`. |
 | Images or thumbnails are missing | Image generation needs OpenAI, or Gemini with billing enabled. The content review panel shows the provider's exact error. |
 | Narration failed (for example, ElevenLabs HTTP 400) | Check the key, its credits, and that `ELEVENLABS_VOICE_ID` is a voice in your account, then use **Regenerate narration only**. |
 | `Error loading sharp module` on Android/Termux | Update to the latest `master`, then run `rm -rf node_modules && npm install --cpu=wasm32`. |

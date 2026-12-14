@@ -85,7 +85,7 @@ You only need **Node.js 18.17+** and **any one text provider**—including **100
 git clone https://github.com/darkzOGx/youtube-automation-agent.git
 cd youtube-automation-agent
 npm install
-npx playwright install chromium   # renders local motion videos; on Linux add --with-deps
+npx playwright install chromium   # optional: HTML slide style (FFmpeg-only rendering works without it); on Linux add --with-deps
 npm run walkthrough               # pick Gemini, Ollama, OpenAI, etc. — skip YouTube for now!
 npm start
 ```
@@ -223,7 +223,7 @@ The three problems people hit most:
 | --- | --- |
 | `Missing credentials for: an AI provider` | Configure any one text provider (including local Ollama) with `npm run walkthrough`, or explore with `npm run demo`. OpenAI isn't required. |
 | Google sign-in shows `Error 403: access_denied` | Add your Google account as a test user under **Google Auth Platform → Audience**. |
-| No video is produced, or it's marked simulated | Read the ✗ lines in the startup capability check, and make sure you ran `npx playwright install chromium`. |
+| No video is produced, or it's marked simulated | Read the ✗ lines in the startup capability check and confirm FFmpeg is available. Chromium is optional. |
 
 Questions and setup help go in [Discussions](https://github.com/darkzOGx/youtube-automation-agent/discussions).
 

@@ -140,7 +140,7 @@ npm ci
 npx playwright install chromium
 ```
 
-`npm ci` installs everything, including FFmpeg. `playwright install chromium` downloads a small browser used to render thumbnails and motion slides.
+`npm ci` installs everything, including FFmpeg. `playwright install chromium` is **optional**: it downloads a small browser for the fancier HTML slide style. Without it, the agent renders slides, Ken Burns motion and thumbnails with FFmpeg and sharp only, so you still get a real MP4. If the Chromium download stalls, skip it.
 
 Optional check that everything works:
 
@@ -214,6 +214,20 @@ On the first run the launcher asks a few questions:
 When it finishes, it starts the server and opens the web UI at **http://127.0.0.1:8004**. Keep this window open while making videos.
 
 Next time, just run `.\start.bat` again; it starts in seconds.
+
+**Check that it uses your GPU.** On the RTX 4050 a 1,500-character chunk should take well under a minute. If each chunk takes several minutes, Chatterbox is running on the CPU. To check:
+
+1. Look at the Chatterbox console window when it starts: it should mention `cuda`, not `cpu`.
+2. In the Chatterbox folder, run:
+
+   ```powershell
+   .\python_embedded\python.exe -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+   ```
+
+   You should see `True NVIDIA GeForce RTX 4050 Laptop GPU`. If you see `False`, re-run the installer and pick **NVIDIA GPU (CUDA)**, and update your NVIDIA driver.
+3. In Chatterbox's `config.yaml`, make sure the `device` setting is `auto` or `cuda` (not `cpu`), then restart it.
+
+The agent's log shows each narration chunk with its elapsed time, so you can see the speed while it runs.
 
 **Which engine?** The web UI has an engine dropdown:
 
@@ -320,6 +334,8 @@ PEXELS_API_KEY=paste-your-pexels-key
 # or, if you couldn't get a Pexels key:
 # PIXABAY_API_KEY=paste-your-pixabay-key
 VISUAL_SOURCE=stock
+NASA_IMAGES=auto
+STOCK_QUERY_HINT=space
 VIDEO_MOTION_EFFECT=kenburns
 VIDEO_PROVIDER=slideshow
 VIDEO_ASPECT_RATIO=16:9

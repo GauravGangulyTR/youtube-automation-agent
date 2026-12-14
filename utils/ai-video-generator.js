@@ -15,6 +15,79 @@ const { buildBurnFilter } = require('./kinetic-captions-service');
 const execFileAsync = promisify(execFile);
 const DEFAULT_OPENAI_IMAGE_MODEL = 'gpt-image-2.6-flare';
 
+// Shared by every generator instance so one "no quota" answer stops all later
+// Gemini image calls for this process (free keys get 429 limit: 0 every time).
+const geminiImageQuota = { exhaustedReason: null };
+
+function escapeXml(value) {
+  return String(value || '').replace(/[<>&'"]/g, char => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', "'": '&apos;', '"': '&quot;' }[char]));
+}
+
+function wrapWords(text, maxChars, maxLines) {
+  const words = String(text || '').replace(/\s+/g, ' ').trim().split(' ').filter(Boolean);
+  const lines = [];
+  let current = '';
+  for (const word of words) {
+    if (current && (current.length + 1 + word.length) > maxChars) {
+      lines.push(current);
+      current = word;
+    } else {
+      current = current ? `${current} ${word}` : word;
+    }
+  }
+  if (current) lines.push(current);
+  if (lines.length <= maxLines) return lines;
+  const kept = lines.slice(0, maxLines);
+  kept[maxLines - 1] = `${kept[maxLines - 1].replace(/[\s,.;:!?]+$/, '')}…`;
+  return kept;
+}
+
+// SVG text rendered by sharp (librsvg); the font stack falls back to whatever
+// bold sans-serif the OS has, so no font files need to ship with the app.
+const OVERLAY_FONT = "Impact, 'Arial Black', 'Segoe UI Black', 'DejaVu Sans', Arial, sans-serif";
+
+function buildTextOverlaySvg({ width, height, heading = '', body = '', align = 'center' }) {
+  let headingSize = Math.round(height * 0.075);
+  let headingLines = wrapWords(heading, 34, 3);
+  if (align === 'thumbnail') {
+    // Widen the wrap until the whole title fits in 3 lines, shrinking the font to match.
+    const upper = String(heading).toUpperCase();
+    let maxChars = 14;
+    while (maxChars < 28 && wrapWords(upper, maxChars, 99).length > 3) maxChars += 2;
+    headingLines = wrapWords(upper, maxChars, 3);
+    const longest = Math.max(...headingLines.map(line => line.length), 1);
+    headingSize = Math.round(Math.min(height * 0.16, (width * 0.9) / (longest * 0.52)));
+  }
+  const bodySize = Math.round(height * 0.04);
+  const bodyLines = wrapWords(body, 60, 2);
+  const lineGap = 1.12;
+  const blockHeight = headingLines.length * headingSize * lineGap + (bodyLines.length ? bodySize * 0.6 + bodyLines.length * bodySize * 1.3 : 0);
+  const anchorX = align === 'thumbnail' ? Math.round(width * 0.05) : Math.round(width / 2);
+  const anchor = align === 'thumbnail' ? 'start' : 'middle';
+  let y = align === 'thumbnail' ? Math.round((height - blockHeight) / 2 + headingSize) : Math.round((height - blockHeight) / 2 + headingSize * 0.9);
+  const texts = [];
+  headingLines.forEach((line, index) => {
+    const fill = align === 'thumbnail' && index === headingLines.length - 1 && headingLines.length > 1 ? '#FFD600' : '#FFFFFF';
+    texts.push(`<text x="${anchorX}" y="${y}" text-anchor="${anchor}" font-family="${OVERLAY_FONT}" font-weight="900" font-size="${headingSize}" fill="${fill}" stroke="#000000" stroke-width="${Math.max(2, Math.round(headingSize / 14))}" paint-order="stroke">${escapeXml(line)}</text>`);
+    y += Math.round(headingSize * lineGap);
+  });
+  if (bodyLines.length) y += Math.round(bodySize * 0.6);
+  bodyLines.forEach(line => {
+    texts.push(`<text x="${anchorX}" y="${y}" text-anchor="${anchor}" font-family="${OVERLAY_FONT}" font-size="${bodySize}" fill="#F1F5F9" stroke="#000000" stroke-width="2" paint-order="stroke">${escapeXml(line)}</text>`);
+    y += Math.round(bodySize * 1.3);
+  });
+  const scrim = align === 'thumbnail'
+    ? '<linearGradient id="s" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#000" stop-opacity="0.75"/><stop offset="0.7" stop-color="#000" stop-opacity="0.15"/><stop offset="1" stop-color="#000" stop-opacity="0"/></linearGradient>'
+    : '<linearGradient id="s" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#000" stop-opacity="0.25"/><stop offset="1" stop-color="#000" stop-opacity="0.65"/></linearGradient>';
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><defs>${scrim}</defs><rect width="100%" height="100%" fill="url(#s)"/>${texts.join('')}</svg>`;
+}
+
+function isNoQuotaError(error) {
+  const raw = `${error?.status || ''} ${error?.code || ''} ${error?.message || error || ''}`;
+  return /limit:\s*0\b/i.test(raw)
+    || (/\b429\b|RESOURCE_EXHAUSTED/i.test(raw) && /free.?tier/i.test(raw));
+}
+
 // Turns an image provider SDK error into one readable line that leads with the
 // fix when the cause is recognisable. @google/genai puts the raw JSON error
 // body in error.message, which is unreadable on a console.
@@ -117,7 +190,10 @@ class AIVideoGenerator {
     // Local / zero-key TTS configuration (Kokoro / OpenedAI Speech / Edge-TTS / Piper)
     this.localTtsUrl = resolvedCredentials.localTts?.baseURL || process.env.KOKORO_TTS_URL || process.env.LOCAL_TTS_URL || null;
     this.localTtsVoice = resolvedCredentials.localTts?.voice || process.env.LOCAL_TTS_VOICE || process.env.KOKORO_TTS_VOICE || 'af_heart';
-    this.localTtsModel = resolvedCredentials.localTts?.model || process.env.LOCAL_TTS_MODEL || 'kokoro';
+    // A reference-audio voice (my_voice.wav) means a voice-cloning server such as
+    // Chatterbox, so do not label it "kokoro" in logs and production evidence.
+    this.localTtsModel = resolvedCredentials.localTts?.model || process.env.LOCAL_TTS_MODEL
+      || (/\.(wav|mp3|flac|ogg|m4a)$/i.test(this.localTtsVoice) || process.env.LOCAL_TTS_VOICE_FILE ? 'chatterbox' : 'kokoro');
     this.edgeTtsVoice = resolvedCredentials.edgeTts?.voice || process.env.EDGE_TTS_VOICE || null;
     this.piperModelPath = resolvedCredentials.piper?.modelPath || process.env.PIPER_MODEL_PATH || null;
 
@@ -279,8 +355,12 @@ class AIVideoGenerator {
     if (!chunks.length) throw new Error('No narration text to synthesize');
     const timeout = Number.parseInt(process.env.LOCAL_TTS_TIMEOUT_MS || '600000', 10) || 600000;
     const buffers = [];
+    const started = Date.now();
+    const seconds = since => ((Date.now() - since) / 1000).toFixed(1);
+    this.logger.info(`Local TTS (${this.localTtsModel}, voice ${voice}): ${chunks.length} chunk(s), ${text.length} characters`);
     for (const [index, chunk] of chunks.entries()) {
-      if (chunks.length > 1) this.logger.info(`Local TTS chunk ${index + 1}/${chunks.length}`);
+      const chunkStarted = Date.now();
+      if (chunks.length > 1) this.logger.info(`Local TTS chunk ${index + 1}/${chunks.length} started (${chunk.length} chars, ${seconds(started)}s elapsed)`);
       const response = await axios({
         method: 'POST',
         url: endpoint,
@@ -297,6 +377,7 @@ class AIVideoGenerator {
         throw new Error('Local TTS endpoint returned empty audio');
       }
       buffers.push(buffer);
+      if (chunks.length > 1) this.logger.info(`Local TTS chunk ${index + 1}/${chunks.length} done in ${seconds(chunkStarted)}s`);
     }
     await fs.mkdir(path.dirname(outputPath), { recursive: true });
     if (buffers.length === 1) {
@@ -304,7 +385,7 @@ class AIVideoGenerator {
     } else {
       await this.joinAudioChunks(buffers, outputPath);
     }
-    this.logger.info(`Local TTS generation complete (${this.localTtsModel}, voice ${voice})`);
+    this.logger.info(`Local TTS generation complete (${this.localTtsModel}, voice ${voice}) in ${seconds(started)}s`);
     return outputPath;
   }
 
@@ -446,13 +527,19 @@ class AIVideoGenerator {
     return outputPath;
   }
 
-  async generateVisualAssets(prompt, style = "ethereal", count = 1) {
+  // True when some AI image provider may still work this session. A Gemini key
+  // that answered "no quota" (free tier) is not retried until restart.
+  hasImageProvider() {
+    return Boolean(this.openai || (this.gemini && !geminiImageQuota.exhaustedReason));
+  }
+
+  async generateVisualAssets(prompt, style = "ethereal", count = 1, options = {}) {
     this.logger.info(`Generating ${count} visual assets with style: ${style}`);
 
     try {
       const preferStock = String(process.env.VISUAL_SOURCE || '').toLowerCase() === 'stock';
-      if (preferStock || (!this.openai && !this.gemini)) {
-        const stockPaths = await this.tryStockPhotos(prompt, count);
+      if (preferStock || !this.hasImageProvider()) {
+        const stockPaths = await this.tryStockPhotos(prompt, count, options.context);
         if (stockPaths) return stockPaths;
         return await this.simulateVisualAssets(prompt, style, count);
       }
@@ -469,20 +556,25 @@ class AIVideoGenerator {
       this.logger.info(`Generated ${localPaths.length} visual assets`);
       return localPaths;
     } catch (error) {
-      this.logger.error('Visual asset generation failed:', error);
+      this.logger.error(`Visual asset generation failed: ${error.message}`);
       // Free-tier Gemini keys cannot generate images; real stock footage beats placeholders.
-      const stockPaths = await this.tryStockPhotos(prompt, count).catch(() => null);
+      const stockPaths = await this.tryStockPhotos(prompt, count, options.context).catch(() => null);
       if (stockPaths) return stockPaths;
       return await this.simulateVisualAssets(prompt, style, count);
     }
   }
 
-  async tryStockPhotos(prompt, count) {
-    if (!this.stockBRoll?.isAvailable() || process.env.STOCK_BROLL_ENABLED === 'false') return null;
+  async tryStockPhotos(prompt, count, context = '') {
+    if (!this.stockBRoll || process.env.STOCK_BROLL_ENABLED === 'false') return null;
+    if (this.stockBRoll.isAvailableFor && !this.stockBRoll.isAvailableFor({ mediaType: 'photo', text: `${prompt} ${context || ''}` })) return null;
+    if (!this.stockBRoll.isAvailableFor && !this.stockBRoll.isAvailable?.()) return null;
+    this.stockSeenIds = this.stockSeenIds || new Set();
     const stockPhotos = await this.stockBRoll.fetchForScenes([prompt], {
       mediaType: 'photo',
       orientation: 'landscape',
-      maxClips: count
+      maxClips: count,
+      context,
+      seenIds: this.stockSeenIds
     });
     if (!stockPhotos.length) return null;
     this.lastStockAssets.push(...stockPhotos);
@@ -496,11 +588,11 @@ class AIVideoGenerator {
     if (this.openai) {
       providers.push({ name: 'OpenAI', model: this.openaiImageModel(), run: () => this.generateOpenAIImage(prompt, imagePath) });
     }
-    if (this.gemini) {
+    if (this.gemini && !geminiImageQuota.exhaustedReason) {
       providers.push({ name: 'Gemini', model: this.geminiImageModel(), run: () => this.generateGeminiImage(prompt, imagePath) });
     }
     if (!providers.length) {
-      throw new Error('No image generation provider configured');
+      throw new Error(geminiImageQuota.exhaustedReason || 'No image generation provider configured');
     }
 
     // Try every configured provider before giving up, so a broken OpenAI key
@@ -512,6 +604,10 @@ class AIVideoGenerator {
       } catch (error) {
         const description = describeImageProviderError(provider.name, provider.model, error);
         failures.push(description);
+        if (provider.name === 'Gemini' && isNoQuotaError(error)) {
+          geminiImageQuota.exhaustedReason = `Gemini image generation skipped for this session: ${description}`;
+          this.logger.warn('This Gemini key has no image quota (free tier). Skipping Gemini image calls until restart; using stock photos instead.');
+        }
         if (index < providers.length - 1) {
           this.logger.warn(`${description} Trying ${providers[index + 1].name} instead.`);
         }
@@ -668,16 +764,16 @@ class AIVideoGenerator {
         const stockClips = await this.stockBRoll.fetchForScenes(prompts, {
           mediaType: 'video',
           orientation: options.orientation || 'landscape',
-          maxClips: Math.min(6, Math.max(2, prompts.length))
+          maxClips: Math.min(6, Math.max(2, prompts.length)),
+          context: options.visualContext || script?.title || ''
         });
         if (stockClips.length) {
           this.lastStockAssets = stockClips;
-          const totalSeconds = this.parseDurationSeconds(options.estimatedDuration || this.calculateScriptDuration(script));
-          const perClip = Math.max(4, totalSeconds / stockClips.length);
+          const totalSeconds = await this.resolveTimelineSeconds(audioPath, options.estimatedDuration || this.calculateScriptDuration(script));
           const segments = stockClips.map(clip => ({
             type: 'video',
             path: clip.localPath,
-            duration: Math.min(clip.duration || perClip, perClip)
+            duration: Number(clip.duration) || 8
           }));
           const produced = await this.generateHybridVideo(
             segments.map((seg, index) => ({ ...seg, index, label: `Stock ${index + 1}` })),
@@ -730,7 +826,7 @@ class AIVideoGenerator {
       const reason = error && error.message ? error.message : String(error);
       this.logger.error(`Video provider generation failed; using the local slideshow: ${reason}`, error);
       try {
-        const produced = await this.generateSlideshowVideo(script, visualAssets, audioPath, outputPath);
+        const produced = await this.generateSlideshowVideo(script, visualAssets, audioPath, outputPath, options);
         this.lastVideoResult = {
           requestedProvider: this.lastVideoResult?.requestedProvider || 'configured-provider',
           actualProvider: 'slideshow', model: 'local-ffmpeg', mode: 'fallback', generatedSeconds: 0,
@@ -752,36 +848,93 @@ class AIVideoGenerator {
   async generateHybridVideo(clips, visualAssets, audioPath, outputPath, totalDuration, options = {}) {
     if (!(await checkFFmpeg())) throw new Error(ffmpegInstallHint());
     const validImages = await this.filterLocalImageAssets(visualAssets);
-    const segments = clips.map(clip => ({ type: 'video', path: clip.path, duration: clip.duration }));
-    const generatedDuration = segments.reduce((sum, item) => sum + item.duration, 0);
-    const remaining = Math.max(0, this.parseDurationSeconds(totalDuration) - generatedDuration);
-    if (remaining && validImages.length) {
-      const perImage = Math.max(2, remaining / validImages.length);
-      for (const imagePath of validImages) segments.push({ type: 'image', path: imagePath, duration: perImage });
-    }
+    const total = await this.resolveTimelineSeconds(audioPath, totalDuration);
+    const segments = this.planTimeline(clips, validImages, total);
     if (!segments.length) throw new Error('No usable provider clips or still images were generated');
+    this.logger.info(`Hybrid timeline: ${segments.length} segments (${clips.length} clips, ${validImages.length} stills) over ${total.toFixed(1)}s`);
 
     const visualPath = outputPath.replace(/\.mp4$/i, '_hybrid_visual.mp4');
-    await this.renderMediaTimeline(segments, visualPath);
+    await this.renderMediaTimeline(segments, visualPath, options);
     await this.addAudioToVideo(visualPath, audioPath, outputPath, { ...options, loopVideo: true });
     await fs.unlink(visualPath).catch(() => {});
     return outputPath;
   }
 
-  async renderMediaTimeline(segments, outputPath) {
+  // Narration length is the real video length; script estimates are often far off.
+  async resolveTimelineSeconds(audioPath, fallbackDuration) {
+    if (await this.isUsableAudioFile(audioPath)) {
+      try {
+        const measured = await this.getMediaDuration(audioPath);
+        if (measured > 0) return measured + 0.5;
+      } catch (_error) { /* fall back to the estimate */ }
+    }
+    return Math.max(1, this.parseDurationSeconds(fallbackDuration));
+  }
+
+  // Lays clips and stills out to fill totalSeconds. Stills are cycled in short
+  // Ken Burns segments (IMAGE_SEGMENT_SECONDS, default 8s) and interleaved
+  // between clips instead of one 90-second frozen image at the end.
+  planTimeline(clips = [], images = [], totalSeconds = 0) {
+    const maxImageSeconds = Math.max(3, Number(process.env.IMAGE_SEGMENT_SECONDS) || 8);
+    const total = Math.max(0, Number(totalSeconds) || 0);
+    const clipSegments = clips.map(clip => ({ type: 'video', path: clip.path, duration: Math.max(1, Number(clip.duration) || 5) }));
+    let clipTotal = clipSegments.reduce((sum, item) => sum + item.duration, 0);
+    if (total && clipTotal > total) {
+      const scale = total / clipTotal;
+      clipSegments.forEach(item => { item.duration = Math.max(0.5, item.duration * scale); });
+      clipTotal = clipSegments.reduce((sum, item) => sum + item.duration, 0);
+    }
+
+    const remaining = Math.max(0, total - clipTotal);
+    const imageSegments = [];
+    if (remaining > 0.5 && images.length) {
+      const count = Math.min(150, Math.max(images.length, Math.ceil(remaining / maxImageSeconds)));
+      const per = remaining / count;
+      for (let i = 0; i < count; i++) imageSegments.push({ type: 'image', path: images[i % images.length], duration: per, variant: i });
+    } else if (remaining > 0.5 && clipSegments.length) {
+      // No stills: stretch clips (they loop) so the visuals cover the narration.
+      clipSegments.forEach(item => { item.duration += remaining / clipSegments.length; });
+    }
+
+    if (!clipSegments.length) return imageSegments;
+    if (!imageSegments.length) return clipSegments;
+    const timeline = [];
+    clipSegments.forEach((clip, index) => {
+      timeline.push(clip);
+      const from = Math.floor((index * imageSegments.length) / clipSegments.length);
+      const to = Math.floor(((index + 1) * imageSegments.length) / clipSegments.length);
+      timeline.push(...imageSegments.slice(from, to));
+    });
+    return timeline;
+  }
+
+  async renderMediaTimeline(segments, outputPath, options = {}) {
+    const width = 1920;
+    const height = 1080;
+    const motion = String(options.motionEffect || process.env.VIDEO_MOTION_EFFECT || 'kenburns').toLowerCase() !== 'static';
     const args = ['-y'];
-    for (const segment of segments) {
-      const duration = Number(segment.duration).toFixed(2);
-      if (segment.type === 'image') args.push('-loop', '1', '-t', duration, '-framerate', '30', '-i', segment.path);
+    const filters = [];
+    segments.forEach((segment, index) => {
+      const duration = Math.max(0.1, Number(segment.duration) || 0);
+      const seconds = duration.toFixed(2);
+      // Fill the 16:9 frame (crop, no black bars) and force square pixels:
+      // concat rejects inputs whose sample aspect ratios differ.
+      const fill = `scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1`;
+      if (segment.type === 'image' && motion) {
+        // A single decoded frame; zoompan emits all the frames for the slot.
+        args.push('-i', segment.path);
+        const frames = Math.max(2, Math.round(duration * 30));
+        filters.push(`[${index}:v]${fill},${this.kenBurnsZoompan(frames, width, height, segment.variant ?? index)},setsar=1,fps=30,format=yuv420p,trim=duration=${seconds},setpts=PTS-STARTPTS[v${index}]`);
+        return;
+      }
+      if (segment.type === 'image') args.push('-loop', '1', '-t', seconds, '-framerate', '30', '-i', segment.path);
       // Loop short clips to fill their slot, but bound the input: an unbounded
       // -stream_loop keeps FFmpeg decoding long after trim has what it needs.
-      else args.push('-stream_loop', '-1', '-t', duration, '-i', segment.path);
-    }
-    const filters = segments.map((segment, index) =>
-      `[${index}:v]scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black,fps=30,format=yuv420p,trim=duration=${Number(segment.duration).toFixed(2)},setpts=PTS-STARTPTS[v${index}]`
-    );
+      else args.push('-stream_loop', '-1', '-t', seconds, '-i', segment.path);
+      filters.push(`[${index}:v]${fill},fps=30,format=yuv420p,trim=duration=${seconds},setpts=PTS-STARTPTS[v${index}]`);
+    });
     filters.push(`${segments.map((_, index) => `[v${index}]`).join('')}concat=n=${segments.length}:v=1:a=0[vout]`);
-    args.push('-filter_complex', filters.join(';'), '-map', '[vout]', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', outputPath);
+    args.push('-filter_complex', filters.join(';'), '-map', '[vout]', '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', outputPath);
     await runFFmpeg(args);
     return outputPath;
   }
@@ -831,15 +984,35 @@ class AIVideoGenerator {
     return outputPath;
   }
 
+  // SLIDESHOW_RENDERER: auto (Playwright if installed, else FFmpeg), ffmpeg, or playwright.
   async generateSlideshowVideo(script, visualAssets, audioPath, outputPath, options = {}) {
+    const renderer = String(options.slideshowRenderer || process.env.SLIDESHOW_RENDERER || 'auto').toLowerCase();
+    if (renderer !== 'ffmpeg') {
+      try {
+        return await this.generatePlaywrightSlideshow(script, visualAssets, audioPath, outputPath, options);
+      } catch (error) {
+        if (renderer === 'playwright' || error.code !== 'PLAYWRIGHT_UNAVAILABLE') throw error;
+        this.logger.warn(`Headless Chromium is not available (${error.message.split('\n')[0]}); rendering the slideshow with FFmpeg only.`);
+      }
+    }
+    return await this.generateFfmpegSlideshow(script, visualAssets, audioPath, outputPath, options);
+  }
+
+  async generatePlaywrightSlideshow(script, visualAssets, audioPath, outputPath, options = {}) {
     this.logger.info('Creating slideshow video...');
 
     if (!(await checkFFmpeg())) {
       throw new Error(ffmpegInstallHint());
     }
 
-    const { chromium } = require('playwright');
-    const browser = await chromium.launch();
+    let browser;
+    try {
+      const { chromium } = require('playwright');
+      browser = await chromium.launch();
+    } catch (error) {
+      error.code = 'PLAYWRIGHT_UNAVAILABLE';
+      throw error;
+    }
     const slidesDir = path.join(path.dirname(outputPath), 'slides');
 
     try {
@@ -888,6 +1061,88 @@ class AIVideoGenerator {
     }
   }
 
+  // Browser-free slideshow: sharp renders each still (stock/AI image or a
+  // gradient, plus the section heading) and FFmpeg adds Ken Burns motion,
+  // crossfades and the narration. Always yields a real MP4 when FFmpeg works.
+  async generateFfmpegSlideshow(script, visualAssets, audioPath, outputPath, options = {}) {
+    this.logger.info('Creating slideshow video with FFmpeg (no browser needed)...');
+    if (!(await checkFFmpeg())) throw new Error(ffmpegInstallHint());
+
+    const slidesDir = path.join(path.dirname(outputPath), `slides_${Date.now()}`);
+    await fs.mkdir(slidesDir, { recursive: true });
+    try {
+      const images = await this.filterLocalImageAssets(visualAssets);
+      const slides = this.buildSlideTexts(script);
+      const duration = await this.resolveSlideshowDuration(script, audioPath);
+      const slideSeconds = Math.max(4, Number(process.env.IMAGE_SEGMENT_SECONDS) || 8);
+      const count = Math.min(90, Math.max(slides.length, Math.ceil(duration / slideSeconds)));
+      const stills = [];
+      let previousSlide = -1;
+      for (let i = 0; i < count; i++) {
+        const slideIndex = Math.min(slides.length - 1, Math.floor((i * slides.length) / count));
+        const slide = slides[slideIndex];
+        const stillPath = path.join(slidesDir, `slide_${String(i).padStart(3, '0')}.jpg`);
+        // Show the heading on the first still of each section; later stills are clean B-roll.
+        await this.renderSlideStill({
+          background: images.length ? images[i % images.length] : null,
+          heading: slideIndex !== previousSlide ? slide.heading : '',
+          body: slideIndex !== previousSlide ? slide.body : '',
+          variant: i
+        }, stillPath);
+        previousSlide = slideIndex;
+        stills.push(stillPath);
+      }
+
+      const videoPath = outputPath.replace(/\.mp4$/i, '_visual.mp4');
+      await this.renderSlidesToVideo(stills, duration, videoPath, {
+        motionEffect: options.motionEffect || process.env.VIDEO_MOTION_EFFECT || 'kenburns'
+      });
+      await this.addAudioToVideo(videoPath, audioPath, outputPath, options);
+      await fs.unlink(videoPath).catch(() => {});
+      return outputPath;
+    } finally {
+      await fs.rm(slidesDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  buildSlideTexts(script = {}) {
+    const firstLine = section => {
+      const content = Array.isArray(section.content)
+        ? section.content.find(line => typeof line === 'string' && line.trim() && !line.startsWith('['))
+        : typeof section.content === 'string' ? section.content : '';
+      return String(content || '').split(/(?<=[.!?])\s/)[0].slice(0, 110);
+    };
+    const slides = [{ heading: script.title || 'Untitled', body: '' }];
+    for (const section of script.mainContent?.sections || []) {
+      if (section?.title) slides.push({ heading: section.title, body: firstLine(section) });
+    }
+    slides.push({ heading: 'Thanks for watching', body: 'Subscribe for more videos like this' });
+    return slides;
+  }
+
+  async renderSlideStill({ background = null, heading = '', body = '', variant = 0 }, outputPath, width = 1920, height = 1080) {
+    const gradients = [['#0b1026', '#3a1c71'], ['#020617', '#1e3a8a'], ['#111827', '#7c2d12']];
+    const [from, to] = gradients[variant % gradients.length];
+    let base;
+    if (background) {
+      try {
+        base = await sharp(background, { failOn: 'none' }).rotate().resize(width, height, { fit: 'cover' }).toBuffer();
+      } catch (_error) { base = null; }
+    }
+    if (!base) {
+      base = await sharp(Buffer.from(
+        `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="${from}"/><stop offset="1" stop-color="${to}"/></linearGradient></defs><rect width="100%" height="100%" fill="url(#g)"/></svg>`
+      )).png().toBuffer();
+    }
+    const overlay = heading || body
+      ? buildTextOverlaySvg({ width, height, heading, body, align: 'center' })
+      : null;
+    const image = sharp(base);
+    if (overlay) image.composite([{ input: Buffer.from(overlay) }]);
+    await image.jpeg({ quality: 90 }).toFile(outputPath);
+    return outputPath;
+  }
+
   async resolveSlideshowDuration(script, audioPath) {
     try {
       return (await this.getMediaDuration(audioPath)) + 0.5;
@@ -897,17 +1152,20 @@ class AIVideoGenerator {
     }
   }
 
-  buildKenBurnsFilter(inputIndex, frames, width, height, variant = 0) {
-    const safeFrames = Math.max(30, Math.round(frames));
+  kenBurnsZoompan(frames, width, height, variant = 0) {
+    const safeFrames = Math.max(2, Math.round(frames));
     const mode = variant % 3;
-    let zoompan;
     if (mode === 0) {
-      zoompan = `zoompan=z='min(zoom+0.0006,1.10)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${safeFrames}:s=${width}x${height}:fps=30`;
-    } else if (mode === 1) {
-      zoompan = `zoompan=z='if(lte(on,1),1.10,max(1.0,zoom-0.0006))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${safeFrames}:s=${width}x${height}:fps=30`;
-    } else {
-      zoompan = `zoompan=z='1.06':x='(iw-iw/zoom)*(on/${safeFrames})':y='ih/2-(ih/zoom/2)':d=${safeFrames}:s=${width}x${height}:fps=30`;
+      return `zoompan=z='min(zoom+0.0006,1.10)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${safeFrames}:s=${width}x${height}:fps=30`;
     }
+    if (mode === 1) {
+      return `zoompan=z='if(lte(on,1),1.10,max(1.0,zoom-0.0006))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${safeFrames}:s=${width}x${height}:fps=30`;
+    }
+    return `zoompan=z='1.06':x='(iw-iw/zoom)*(on/${safeFrames})':y='ih/2-(ih/zoom/2)':d=${safeFrames}:s=${width}x${height}:fps=30`;
+  }
+
+  buildKenBurnsFilter(inputIndex, frames, width, height, variant = 0) {
+    const zoompan = this.kenBurnsZoompan(Math.max(30, Math.round(frames)), width, height, variant);
     return `[${inputIndex}:v]scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},${zoompan},setpts=PTS-STARTPTS,setsar=1,format=yuv420p[s${inputIndex}]`;
   }
 
@@ -1393,29 +1651,69 @@ class AIVideoGenerator {
     }
   }
 
-  async generateThumbnail(script, style = "ethereal") {
+  async generateThumbnail(script, style = "ethereal", options = {}) {
     this.logger.info('Generating custom thumbnail...');
+    const title = script?.title || 'Untitled';
+    const thumbnailDir = path.join(__dirname, '..', 'uploads', 'thumbnails');
+    await fs.mkdir(thumbnailDir, { recursive: true });
 
-    try {
-      if (!this.openai && !this.gemini) {
-        return await this.simulateThumbnailGeneration(script, style);
+    const preferStock = String(process.env.VISUAL_SOURCE || '').toLowerCase() === 'stock';
+    if (!preferStock && this.hasImageProvider()) {
+      try {
+        const prompt = `YouTube thumbnail for "${title}", ${style} style, eye-catching, high contrast text, professional design, clickable, engaging`;
+        const thumbnailPath = path.join(thumbnailDir, `thumbnail_${Date.now()}.png`);
+        await this.generateImage(prompt, thumbnailPath);
+        const metadata = await sharp(thumbnailPath).metadata();
+        return {
+          path: thumbnailPath,
+          dimensions: { width: metadata.width, height: metadata.height },
+          fileSize: await this.getFileSize(thumbnailPath),
+          source: 'ai'
+        };
+      } catch (error) {
+        this.logger.warn(`AI thumbnail failed (${error.message.split('\n')[0]}); building a free stock-photo thumbnail instead.`);
       }
+    }
 
-      const prompt = `YouTube thumbnail for "${script.title}", ${style} style, eye-catching, high contrast text, professional design, clickable, engaging`;
-      const thumbnailPath = path.join(__dirname, '..', 'uploads', 'thumbnails', `thumbnail_${Date.now()}.png`);
-
-      await this.generateImage(prompt, thumbnailPath);
-      const metadata = await sharp(thumbnailPath).metadata();
-
+    // Free path: best stock photo (NASA/Pexels/Pixabay) + bold title text.
+    try {
+      let background = options.backgroundImage || null;
+      if (!background) {
+        const stock = await this.tryStockPhotos(title, 1, options.context || '').catch(() => null);
+        background = stock?.[0] || null;
+      }
+      const thumbnailPath = path.join(thumbnailDir, `thumbnail_${Date.now()}.jpg`);
+      await this.composeTitleThumbnail(background, options.text || title, thumbnailPath);
       return {
         path: thumbnailPath,
-        dimensions: { width: metadata.width, height: metadata.height },
-        fileSize: await this.getFileSize(thumbnailPath)
+        dimensions: { width: 1280, height: 720 },
+        fileSize: await this.getFileSize(thumbnailPath),
+        source: background ? 'stock' : 'text'
       };
     } catch (error) {
       this.logger.error('Thumbnail generation failed:', error);
       return await this.simulateThumbnailGeneration(script, style);
     }
+  }
+
+  async composeTitleThumbnail(background, title, outputPath, width = 1280, height = 720) {
+    let base = null;
+    if (background) {
+      try {
+        base = await sharp(background, { failOn: 'none' }).rotate().resize(width, height, { fit: 'cover', position: 'attention' }).toBuffer();
+      } catch (_error) { base = null; }
+    }
+    if (!base) {
+      base = await sharp(Buffer.from(
+        `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><defs><radialGradient id="g" cx="0.7" cy="0.4" r="0.9"><stop offset="0" stop-color="#3b82f6"/><stop offset="0.5" stop-color="#1e1b4b"/><stop offset="1" stop-color="#020617"/></radialGradient></defs><rect width="100%" height="100%" fill="url(#g)"/></svg>`
+      )).png().toBuffer();
+    }
+    const overlay = buildTextOverlaySvg({ width, height, heading: title, align: 'thumbnail' });
+    await sharp(base)
+      .composite([{ input: Buffer.from(overlay) }])
+      .jpeg({ quality: 90 })
+      .toFile(outputPath);
+    return outputPath;
   }
 
   async getFileSize(filePath) {
@@ -1494,4 +1792,4 @@ class AIVideoGenerator {
   }
 }
 
-module.exports = { AIVideoGenerator, describeImageProviderError };
+module.exports = { AIVideoGenerator, describeImageProviderError, isNoQuotaError, geminiImageQuota, buildTextOverlaySvg, wrapWords };

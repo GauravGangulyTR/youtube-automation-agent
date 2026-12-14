@@ -9,6 +9,11 @@
 - Stock photos (Pexels/Pixabay) replace placeholder slides when AI image generation fails; `VISUAL_SOURCE=stock` skips AI images
 - Ollama now defaults to `qwen3:8b` (fits 6–8 GB GPUs) with `gemma3:4b`, `llama3.1:8b`, `qwen3:14b`, `gemma3:12b`, and `llama3.3` selectable
 - Added [Windows local setup](docs/windows-local-setup.md), including a no-admin install path
+- Fixed stock/hybrid assembly failing with FFmpeg "SAR … do not match": every input is cropped to 1920x1080 with `setsar=1`, vertical clips are skipped for 16:9, and stills are cut into short Ken Burns segments that exactly cover the narration (`IMAGE_SEGMENT_SECONDS`)
+- Slideshows no longer require Chromium: a pure FFmpeg + sharp renderer is used when Playwright is missing (`SLIDESHOW_RENDERER=auto|ffmpeg|playwright`)
+- Free thumbnails: when AI images are unavailable (free Gemini keys return 429 `limit: 0`), a 1280x720 thumbnail is built from a stock/NASA photo with bold title text; the no-quota answer is cached so Gemini images are not retried every scene. Placeholder thumbnails are never uploaded
+- Stock search keeps to the video's niche (space/ocean/earth, or `STOCK_QUERY_HINT`) and can use the keyless NASA Image and Video Library for space topics (`NASA_IMAGES=auto|true|false`)
+- Local TTS logs show per-chunk and total elapsed time, and the model label defaults to `chatterbox` for voice-file narration
 
 ## v2.12.0 — 2026-11-19
 
