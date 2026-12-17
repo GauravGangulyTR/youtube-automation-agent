@@ -7,7 +7,7 @@ const { promisify } = require('util');
 const axios = require('axios');
 const sharp = require('sharp');
 const { Logger } = require('./logger');
-const { runFFmpeg, getMediaDuration, checkFFmpeg, ffmpegInstallHint } = require('./ffmpeg');
+const { runFFmpeg, getMediaDuration, checkFFmpeg, ffmpegInstallHint, renderTimeoutMs, hasAudioStream } = require('./ffmpeg');
 const { MediaGenerationService } = require('./media-generation-service');
 const { StockBRollService } = require('./stock-broll-service');
 const { buildBurnFilter } = require('./kinetic-captions-service');
@@ -737,7 +737,8 @@ class AIVideoGenerator {
             visualAssets,
             audioPath,
             outputPath,
-            options.estimatedDuration || this.calculateScriptDuration(script)
+            options.estimatedDuration || this.calculateScriptDuration(script),
+            options
           );
           this.lastVideoResult = {
             requestedProvider: generated.requestedProvider,
@@ -851,12 +852,17 @@ class AIVideoGenerator {
     const total = await this.resolveTimelineSeconds(audioPath, totalDuration);
     const segments = this.planTimeline(clips, validImages, total);
     if (!segments.length) throw new Error('No usable provider clips or still images were generated');
-    this.logger.info(`Hybrid timeline: ${segments.length} segments (${clips.length} clips, ${validImages.length} stills) over ${total.toFixed(1)}s`);
+    const clipSlots = segments.filter(seg => seg.type === 'video').length;
+    const stillSlots = segments.length - clipSlots;
+    this.logger.info(`Hybrid timeline: ${segments.length} segments (${clipSlots} clip slots from ${clips.length} clips, ${stillSlots} still slots from ${validImages.length} stills) over ${total.toFixed(1)}s`);
 
     const visualPath = outputPath.replace(/\.mp4$/i, '_hybrid_visual.mp4');
-    await this.renderMediaTimeline(segments, visualPath, options);
-    await this.addAudioToVideo(visualPath, audioPath, outputPath, { ...options, loopVideo: true });
-    await fs.unlink(visualPath).catch(() => {});
+    try {
+      await this.renderMediaTimeline(segments, visualPath, options);
+      await this.addAudioToVideo(visualPath, audioPath, outputPath, { ...options, loopVideo: true });
+    } finally {
+      await fs.unlink(visualPath).catch(() => {});
+    }
     return outputPath;
   }
 
@@ -878,6 +884,10 @@ class AIVideoGenerator {
     const maxImageSeconds = Math.max(3, Number(process.env.IMAGE_SEGMENT_SECONDS) || 8);
     const total = Math.max(0, Number(totalSeconds) || 0);
     const clipSegments = clips.map(clip => ({ type: 'video', path: clip.path, duration: Math.max(1, Number(clip.duration) || 5) }));
+    // With stills available, cap each clip so long stock clips do not eat the
+    // whole timeline and leave every still unused.
+    const maxClipSeconds = Math.max(3, Number(process.env.CLIP_SEGMENT_SECONDS) || 12);
+    if (images.length) clipSegments.forEach(item => { item.duration = Math.min(item.duration, maxClipSeconds); });
     let clipTotal = clipSegments.reduce((sum, item) => sum + item.duration, 0);
     if (total && clipTotal > total) {
       const scale = total / clipTotal;
@@ -908,34 +918,58 @@ class AIVideoGenerator {
     return timeline;
   }
 
+  // Renders each segment to its own normalized 1080p30 MP4, then joins them
+  // with the concat demuxer (stream copy). The previous single filter_complex
+  // fed every clip and still into one concat filter; with several 4K stock
+  // clips FFmpeg buffered decoded frames for inputs concat was not reading yet
+  // and could stall indefinitely with no timeout. Per-segment renders keep
+  // memory bounded, give progress logs, and each has a hard timeout.
   async renderMediaTimeline(segments, outputPath, options = {}) {
-    const width = 1920;
-    const height = 1080;
+    const width = Number(options.width) || 1920;
+    const height = Number(options.height) || 1080;
     const motion = String(options.motionEffect || process.env.VIDEO_MOTION_EFFECT || 'kenburns').toLowerCase() !== 'static';
-    const args = ['-y'];
-    const filters = [];
-    segments.forEach((segment, index) => {
-      const duration = Math.max(0.1, Number(segment.duration) || 0);
-      const seconds = duration.toFixed(2);
-      // Fill the 16:9 frame (crop, no black bars) and force square pixels:
-      // concat rejects inputs whose sample aspect ratios differ.
-      const fill = `scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1`;
-      if (segment.type === 'image' && motion) {
-        // A single decoded frame; zoompan emits all the frames for the slot.
-        args.push('-i', segment.path);
-        const frames = Math.max(2, Math.round(duration * 30));
-        filters.push(`[${index}:v]${fill},${this.kenBurnsZoompan(frames, width, height, segment.variant ?? index)},setsar=1,fps=30,format=yuv420p,trim=duration=${seconds},setpts=PTS-STARTPTS[v${index}]`);
-        return;
+    const workDir = `${outputPath}.parts`;
+    await fs.mkdir(workDir, { recursive: true });
+    const parts = [];
+    const totalSeconds = segments.reduce((sum, seg) => sum + Math.max(0.1, Number(seg.duration) || 0), 0);
+    let doneSeconds = 0;
+    try {
+      for (let index = 0; index < segments.length; index++) {
+        const segment = segments[index];
+        const duration = Math.max(0.1, Number(segment.duration) || 0);
+        const seconds = duration.toFixed(2);
+        // Fill the frame (crop, no black bars) and force square pixels.
+        const fill = `scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1`;
+        const partPath = path.join(workDir, `part_${String(index).padStart(3, '0')}.mp4`);
+        const args = ['-y', '-loglevel', 'error', '-stats'];
+        let filter;
+        if (segment.type === 'image' && motion) {
+          // Pre-scale big stills so zoompan never works on 6000px photos.
+          args.push('-i', segment.path);
+          const frames = Math.max(2, Math.round(duration * 30));
+          filter = `${fill},${this.kenBurnsZoompan(frames, width, height, segment.variant ?? index)},setsar=1,fps=30,format=yuv420p`;
+        } else if (segment.type === 'image') {
+          args.push('-loop', '1', '-framerate', '30', '-i', segment.path);
+          filter = `${fill},fps=30,format=yuv420p`;
+        } else {
+          args.push('-stream_loop', '-1', '-i', segment.path);
+          filter = `${fill},fps=30,format=yuv420p`;
+        }
+        args.push('-vf', filter, '-t', seconds, '-an', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p', '-r', '30', partPath);
+        const started = Date.now();
+        await runFFmpeg(args, { timeoutMs: options.segmentTimeoutMs || renderTimeoutMs(duration) });
+        doneSeconds += duration;
+        parts.push(partPath);
+        this.logger.info(`Rendered segment ${index + 1}/${segments.length} (${segment.type}, ${seconds}s) in ${((Date.now() - started) / 1000).toFixed(1)}s — ${Math.round((doneSeconds / Math.max(0.1, totalSeconds)) * 100)}% of timeline`);
       }
-      if (segment.type === 'image') args.push('-loop', '1', '-t', seconds, '-framerate', '30', '-i', segment.path);
-      // Loop short clips to fill their slot, but bound the input: an unbounded
-      // -stream_loop keeps FFmpeg decoding long after trim has what it needs.
-      else args.push('-stream_loop', '-1', '-t', seconds, '-i', segment.path);
-      filters.push(`[${index}:v]${fill},fps=30,format=yuv420p,trim=duration=${seconds},setpts=PTS-STARTPTS[v${index}]`);
-    });
-    filters.push(`${segments.map((_, index) => `[v${index}]`).join('')}concat=n=${segments.length}:v=1:a=0[vout]`);
-    args.push('-filter_complex', filters.join(';'), '-map', '[vout]', '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', outputPath);
-    await runFFmpeg(args);
+      const listFile = path.join(workDir, 'concat.txt');
+      await fs.writeFile(listFile, parts.map(part => `file '${part.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`).join('\n'));
+      await runFFmpeg(['-y', '-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i', listFile, '-c', 'copy', outputPath], {
+        timeoutMs: renderTimeoutMs(totalSeconds / 4)
+      });
+    } finally {
+      await fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
+    }
     return outputPath;
   }
 
@@ -1208,7 +1242,7 @@ class AIVideoGenerator {
           '-r', '30',
           videoPath
         );
-        await runFFmpeg(args);
+        await runFFmpeg(args, { timeoutMs: renderTimeoutMs(totalDuration) });
         return videoPath;
       }
       let prev = '[s0]';
@@ -1229,7 +1263,7 @@ class AIVideoGenerator {
         '-r', '30',
         videoPath
       );
-      await runFFmpeg(args);
+      await runFFmpeg(args, { timeoutMs: renderTimeoutMs(totalDuration) });
       return videoPath;
     }
 
@@ -1239,7 +1273,7 @@ class AIVideoGenerator {
 
     if (stills.length === 1) {
       args.push('-vf', 'format=yuv420p', '-c:v', 'libx264', videoPath);
-      await runFFmpeg(args);
+      await runFFmpeg(args, { timeoutMs: renderTimeoutMs(totalDuration) });
       return videoPath;
     }
 
@@ -1261,7 +1295,7 @@ class AIVideoGenerator {
       videoPath
     );
 
-    await runFFmpeg(args);
+    await runFFmpeg(args, { timeoutMs: renderTimeoutMs(totalDuration) });
     return videoPath;
   }
 
@@ -1561,10 +1595,18 @@ class AIVideoGenerator {
       ? outputPath.replace(/\.mp4$/i, '_muxed.mp4')
       : outputPath;
 
-    const videoInput = options.loopVideo ? ['-stream_loop', '-1', '-i', videoPath] : ['-i', videoPath];
+    let narrationSeconds = 0;
+    try { narrationSeconds = await this.getMediaDuration(audioPath); } catch (_error) { narrationSeconds = 0; }
+    // An infinite -stream_loop with -c:v copy and -shortest never terminates on
+    // current FFmpeg builds (the muxed file grows forever). Always bound the
+    // output with -t at the narration length, and only loop when it is known.
+    const loop = Boolean(options.loopVideo) && narrationSeconds > 0;
+    const videoInput = loop ? ['-stream_loop', '-1', '-i', videoPath] : ['-i', videoPath];
+    const durationArgs = narrationSeconds > 0 ? ['-t', narrationSeconds.toFixed(3)] : [];
     const bgmPath = options.disableBgm ? null : await this.resolveBgmTrack(options);
-    const captionsPath = options.burnCaptions && options.captionsPath ? options.captionsPath : null;
+    const captionsPath = this.shouldBurnCaptions(options) ? options.captionsPath : null;
     const bgmVolume = Math.min(0.6, Math.max(0.02, Number(options.bgmVolume ?? process.env.BGM_VOLUME ?? 0.16)));
+    const muxTimeout = { timeoutMs: renderTimeoutMs((narrationSeconds || 600) / (captionsPath ? 1 : 4)) };
 
     if (bgmPath || captionsPath) {
       const args = ['-y', ...videoInput, '-i', audioPath];
@@ -1596,18 +1638,35 @@ class AIVideoGenerator {
       } else {
         args.push('-c:v', 'copy');
       }
-      args.push('-c:a', 'aac', '-b:a', '192k', '-shortest', muxPath);
-      await runFFmpeg(args);
+      args.push('-c:a', 'aac', '-b:a', '192k', ...durationArgs, '-shortest', muxPath);
+      await runFFmpeg(args, muxTimeout);
     } else {
-      await runFFmpeg(['-y', ...videoInput, '-i', audioPath, '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'aac', '-shortest', muxPath]);
+      await runFFmpeg(['-y', ...videoInput, '-i', audioPath, '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'aac', ...durationArgs, '-shortest', muxPath], muxTimeout);
     }
 
     if (muxPath !== outputPath) {
       await fs.rename(muxPath, outputPath);
     }
 
-    this.logger.info(bgmPath ? 'Audio + auto-ducked background music added to video successfully' : 'Audio added to video successfully');
+    if (!(await hasAudioStream(outputPath))) {
+      const error = new Error('Muxed video has no audio stream; refusing to treat a silent file as the final video.');
+      error.code = 'AUDIO_MUX_FAILED';
+      throw error;
+    }
+
+    this.logger.info(`${bgmPath ? 'Audio + auto-ducked background music' : 'Audio'} added to video${captionsPath ? ' with burned captions' : ''}`);
     return outputPath;
+  }
+
+  // BURN_CAPTIONS=true|false overrides; otherwise Shorts (vertical) burn by
+  // default and long-form keeps the .srt as a YouTube caption track only.
+  shouldBurnCaptions(options = {}) {
+    if (!options.captionsPath) return false;
+    if (options.burnCaptions === true || options.burnCaptions === false) return options.burnCaptions;
+    const flag = String(process.env.BURN_CAPTIONS || '').trim().toLowerCase();
+    if (['true', '1', 'yes', 'on'].includes(flag)) return true;
+    if (['false', '0', 'no', 'off'].includes(flag)) return false;
+    return options.orientation === 'portrait' || options.format === 'short' || options.isShort === true;
   }
 
   async isUsableAudioFile(audioPath) {

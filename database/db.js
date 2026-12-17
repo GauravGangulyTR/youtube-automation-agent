@@ -971,11 +971,19 @@ class Database {
     const scenes = await this.listProductionScenes(productionId);
     const sceneRevisions = scenes.length ? await this.listProductionSceneRevisions(productionId, 50) : [];
     const shorts = await this.listShortClips(productionId);
+    const strategy = JSON.parse(row.strategy || '{}');
+    if (!strategy.topic) {
+      const job = await this.getRow(
+        'SELECT topic FROM generation_jobs WHERE production_id = ? ORDER BY created_at DESC LIMIT 1',
+        [productionId]
+      ).catch(() => null);
+      if (job?.topic) strategy.topic = job.topic;
+    }
     return {
       ...row,
       assets: JSON.parse(row.assets || '{}'),
       timeline: JSON.parse(row.timeline || '{}'),
-      strategy: JSON.parse(row.strategy || '{}'),
+      strategy,
       script: JSON.parse(row.script || '{}'),
       thumbnail: JSON.parse(row.thumbnail || '{}'),
       seo: JSON.parse(row.seo || '{}'),
@@ -1000,7 +1008,8 @@ class Database {
               ps.strategy, ps.script, ps.seo,
               cr.status AS review_status, cr.quality_checks,
               sch.id AS schedule_id, sch.status AS schedule_status,
-              sch.publish_time, sch.youtube_url, sch.error_message
+              sch.publish_time, sch.youtube_url, sch.error_message,
+              (SELECT topic FROM generation_jobs WHERE production_id = p.id ORDER BY created_at DESC LIMIT 1) AS job_topic
        FROM productions p
        LEFT JOIN production_snapshots ps ON ps.production_id = p.id
        LEFT JOIN content_reviews cr ON cr.production_id = p.id
@@ -1023,8 +1032,8 @@ class Database {
         assets,
         timeline: JSON.parse(row.timeline || '{}'),
         qualityChecks: JSON.parse(row.quality_checks || '[]'),
-        title: seo.title || script.title || strategy.topic || row.id,
-        topic: strategy.topic || '',
+        title: seo.title || script.title || strategy.topic || row.job_topic || row.id,
+        topic: strategy.topic || row.job_topic || '',
         hasVideo: Boolean(assets.finalVideo?.path && !assets.finalVideo?.simulated),
         hasThumbnail: Boolean(assets.thumbnail?.path)
       };

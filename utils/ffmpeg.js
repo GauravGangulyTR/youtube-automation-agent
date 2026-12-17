@@ -1,4 +1,4 @@
-const { execFile } = require('child_process');
+const { execFile, spawn } = require('child_process');
 const fs = require('fs');
 const { promisify } = require('util');
 
@@ -41,8 +41,100 @@ async function checkFFmpeg() {
   }
 }
 
-async function runFFmpeg(args) {
-  return execFileAsync(getFFmpegPath(), args, { maxBuffer: 32 * 1024 * 1024 });
+const STDERR_TAIL_BYTES = 64 * 1024;
+
+function parseFFmpegTime(text) {
+  const matches = String(text || '').match(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/g);
+  if (!matches) return null;
+  const last = matches[matches.length - 1].match(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/);
+  return Number(last[1]) * 3600 + Number(last[2]) * 60 + Number(last[3]);
+}
+
+function defaultTimeoutMs() {
+  const configured = Number(process.env.FFMPEG_TIMEOUT_MS);
+  return Number.isFinite(configured) && configured > 0 ? configured : 0;
+}
+
+/**
+ * Run FFmpeg without ever hanging the pipeline:
+ * - `-nostdin` so FFmpeg never waits on a console that nobody types into;
+ * - stderr is streamed (only the tail is kept) instead of buffered, so long
+ *   renders cannot overflow execFile's maxBuffer;
+ * - an optional hard timeout (options.timeoutMs or FFMPEG_TIMEOUT_MS) kills
+ *   the process and rejects with code FFMPEG_TIMEOUT;
+ * - options.onProgress(seconds) receives the encoded timestamp.
+ */
+function runFFmpeg(args, options = {}) {
+  const finalArgs = args[0] === '-nostdin' ? args : ['-nostdin', ...args];
+  const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : defaultTimeoutMs();
+  return new Promise((resolve, reject) => {
+    let child;
+    try {
+      child = spawn(getFFmpegPath(), finalArgs, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let lastProgress = -1;
+    const timer = timeoutMs ? setTimeout(() => {
+      timedOut = true;
+      try { child.kill('SIGKILL'); } catch (_error) { /* already gone */ }
+    }, timeoutMs) : null;
+
+    child.stdout.on('data', chunk => {
+      stdout += chunk.toString();
+      if (stdout.length > STDERR_TAIL_BYTES) stdout = stdout.slice(-STDERR_TAIL_BYTES);
+    });
+    child.stderr.on('data', chunk => {
+      const text = chunk.toString();
+      stderr += text;
+      if (stderr.length > STDERR_TAIL_BYTES) stderr = stderr.slice(-STDERR_TAIL_BYTES);
+      if (typeof options.onProgress === 'function') {
+        const seconds = parseFFmpegTime(text);
+        if (seconds !== null && seconds !== lastProgress) {
+          lastProgress = seconds;
+          try { options.onProgress(seconds); } catch (_error) { /* progress is best effort */ }
+        }
+      }
+    });
+    child.on('error', error => {
+      if (timer) clearTimeout(timer);
+      error.stderr = stderr;
+      reject(error);
+    });
+    child.on('close', code => {
+      if (timer) clearTimeout(timer);
+      if (timedOut) {
+        const error = new Error(`FFmpeg timed out after ${Math.round(timeoutMs / 1000)}s and was stopped`);
+        error.code = 'FFMPEG_TIMEOUT';
+        error.stderr = stderr;
+        reject(error);
+        return;
+      }
+      if (code === 0) {
+        resolve({ stdout, stderr });
+        return;
+      }
+      const tail = stderr.trim().split(/\r?\n/).slice(-3).join(' | ');
+      const error = new Error(`FFmpeg exited with code ${code}${tail ? `: ${tail}` : ''}`);
+      error.code = code;
+      error.stderr = stderr;
+      reject(error);
+    });
+  });
+}
+
+// Generous timeout for a render of `mediaSeconds` of output: FFMPEG_TIMEOUT_MS
+// wins, otherwise 3 minutes + 6x real time (a slow laptop encodes 1080p at
+// roughly 0.5-2x real time).
+function renderTimeoutMs(mediaSeconds) {
+  const configured = defaultTimeoutMs();
+  if (configured) return configured;
+  const seconds = Math.max(0, Number(mediaSeconds) || 0);
+  return Math.round((180 + seconds * 6) * 1000);
 }
 
 function getFFprobePath() {
@@ -90,4 +182,25 @@ function ffmpegInstallHint() {
   return `FFmpeg not found. Install it with: ${platformHint} — or run "npm install" again to fetch the bundled ffmpeg-static binary, or set FFMPEG_PATH to your ffmpeg executable.`;
 }
 
-module.exports = { getFFmpegPath, getFFprobePath, getMediaDuration, checkFFmpeg, runFFmpeg, ffmpegInstallHint };
+async function hasAudioStream(filePath) {
+  try {
+    const { stdout } = await execFileAsync(getFFprobePath(), [
+      '-v', 'error', '-select_streams', 'a', '-show_entries', 'stream=codec_type',
+      '-of', 'csv=p=0', filePath
+    ]);
+    return /audio/.test(String(stdout || ''));
+  } catch (_error) {
+    // No ffprobe: FFmpeg prints "Stream #0:1: Audio:" for files with audio.
+  }
+  try {
+    await runFFmpeg(['-i', filePath]);
+  } catch (error) {
+    return /Stream #\d+:\d+.*Audio:/i.test(String(error.stderr || ''));
+  }
+  return false;
+}
+
+module.exports = {
+  getFFmpegPath, getFFprobePath, getMediaDuration, checkFFmpeg, runFFmpeg,
+  ffmpegInstallHint, renderTimeoutMs, parseFFmpegTime, hasAudioStream
+};

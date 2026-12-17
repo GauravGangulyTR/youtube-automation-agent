@@ -75,6 +75,7 @@ class SystemTest {
       { name: 'Stock B-Roll & Channel Recipes', test: () => this.testStockBRollAndRecipes() },
       { name: 'Local LLM (Ollama/LM Studio) & Local TTS', test: () => this.testLocalStackProviders() },
       { name: 'Free Stock Video Pipeline (SAR, NASA, FFmpeg Slideshow, Thumbnail)', test: () => this.testFreeStockVideoPipeline() },
+      { name: 'Render Hang Fix, Timeout & Audio Mux', test: () => this.testRenderHangFixAndAudioMux() },
       { name: 'News Feeds, Rate Limits, Grounding & Own-Voice TTS', test: () => this.testNewsAndFreeTierStack() },
       { name: 'URL/GitHub Ingest & Multi-Platform Export Pack', test: () => this.testSourceIngestAndExportPack() },
       { name: 'MCP Server Protocol & Tools', test: () => this.testMCPServer() },
@@ -4068,6 +4069,62 @@ class SystemTest {
     const strategy = applyRecipeToStrategy('ai-tech-digest', {});
     if (!applied.topic || applied.style !== 'story' || !strategy.contentPillars.length) {
       throw new Error('Channel recipe application returned incomplete parameters');
+    }
+  }
+
+  async testRenderHangFixAndAudioMux() {
+    const assert = require('assert');
+    const fs = require('fs').promises;
+    const os = require('os');
+    const { AIVideoGenerator } = require('./utils/ai-video-generator');
+    const { scaleSrtToDuration } = require('./agents/production-management-agent');
+    const { runFFmpeg, checkFFmpeg, getMediaDuration, hasAudioStream, parseFFmpegTime } = require('./utils/ffmpeg');
+
+    // Caption cues are stretched to the real narration length.
+    const srt = '1\n00:00:00,000 --> 00:00:05,000\nA\n\n2\n00:00:05,000 --> 00:00:10,000\nB\n';
+    const scaled = scaleSrtToDuration(srt, 20);
+    assert.ok(scaled.includes('00:00:10,000 --> 00:00:20,000'), scaled);
+    assert.strictEqual(parseFFmpegTime('frame=1 time=00:01:02.50 bitrate'), 62.5);
+
+    if (!(await checkFFmpeg())) {
+      console.log('   FFmpeg unavailable; skipped render checks');
+      return;
+    }
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'yaa-mux-'));
+    try {
+      // A hung FFmpeg is killed and reported instead of blocking forever.
+      await assert.rejects(
+        runFFmpeg(['-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=30', '-f', 'null', '-'], { timeoutMs: 1500 }),
+        error => error.code === 'FFMPEG_TIMEOUT'
+      );
+
+      const clip = path.join(dir, 'clip.mp4');
+      const vertical = path.join(dir, 'vertical.mp4');
+      const still = path.join(dir, 'still.png');
+      const narration = path.join(dir, 'narration.mp3');
+      await runFFmpeg(['-y', '-f', 'lavfi', '-i', 'testsrc=size=640x360:rate=30', '-t', '2', clip]);
+      await runFFmpeg(['-y', '-f', 'lavfi', '-i', 'testsrc=size=360x640:rate=25', '-t', '1', vertical]);
+      await runFFmpeg(['-y', '-f', 'lavfi', '-i', 'color=c=navy:s=800x600', '-frames:v', '1', still]);
+      await runFFmpeg(['-y', '-f', 'lavfi', '-i', 'sine=frequency=330:duration=6', narration]);
+
+      const generator = new AIVideoGenerator({}, {});
+      generator.logger = { info() {}, warn() {}, error() {}, success() {} };
+      const output = path.join(dir, 'final.mp4');
+      // Previously the looped stream-copy mux never terminated; this must finish fast.
+      const started = Date.now();
+      await generator.generateHybridVideo(
+        [{ path: clip, duration: 2 }, { path: vertical, duration: 1 }], [still], narration, output, 6, {}
+      );
+      assert.ok(Date.now() - started < 90000, 'hybrid render took too long');
+      assert.strictEqual(await hasAudioStream(output), true, 'final mp4 must contain the narration audio');
+      const duration = await getMediaDuration(output);
+      assert.ok(Math.abs(duration - 6) < 1, `final duration ${duration}s should match the 6s narration`);
+      await assert.rejects(fs.access(`${output.replace(/\.mp4$/, '_hybrid_visual.mp4')}.parts`));
+
+      assert.strictEqual(generator.shouldBurnCaptions({ captionsPath: 'x.srt', orientation: 'portrait' }), true);
+      assert.strictEqual(generator.shouldBurnCaptions({ captionsPath: 'x.srt' }), false);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
     }
   }
 

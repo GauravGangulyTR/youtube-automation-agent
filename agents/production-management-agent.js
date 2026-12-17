@@ -4,6 +4,35 @@ const { Logger } = require('../utils/logger');
 const { AIVideoGenerator } = require('../utils/ai-video-generator');
 const { SceneRepairService } = require('../utils/scene-repair-service');
 
+function parseSrtTime(value) {
+  const match = String(value).match(/(\d+):(\d+):(\d+),(\d+)/);
+  if (!match) return 0;
+  return Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]) + Number(match[4]) / 1000;
+}
+
+function formatSrtTime(seconds) {
+  const safe = Math.max(0, seconds);
+  const hours = Math.floor(safe / 3600);
+  const minutes = Math.floor((safe % 3600) / 60);
+  const secs = Math.floor(safe % 60);
+  const ms = Math.min(999, Math.round((safe % 1) * 1000));
+  return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(secs).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
+}
+
+// Script-estimated SRT timings (fixed 5s hook, 60s sections...) rarely match
+// the real narration; stretch every cue proportionally to the measured length.
+function scaleSrtToDuration(srt, targetSeconds) {
+  const target = Number(targetSeconds);
+  if (!srt || !Number.isFinite(target) || target <= 0) return srt;
+  const stamps = [...String(srt).matchAll(/(\d+:\d+:\d+,\d+)\s*-->\s*(\d+:\d+:\d+,\d+)/g)];
+  if (!stamps.length) return srt;
+  const end = Math.max(...stamps.map(match => parseSrtTime(match[2])));
+  if (!(end > 0)) return srt;
+  const factor = target / end;
+  return String(srt).replace(/(\d+:\d+:\d+,\d+)\s*-->\s*(\d+:\d+:\d+,\d+)/g, (_all, start, stop) =>
+    `${formatSrtTime(parseSrtTime(start) * factor)} --> ${formatSrtTime(parseSrtTime(stop) * factor)}`);
+}
+
 class ProductionManagementAgent {
   constructor(db, credentials) {
     this.db = db;
@@ -88,8 +117,13 @@ class ProductionManagementAgent {
       // Add to pipeline
       this.pipeline.push(productionData);
       
-      // Save to database
+      // Save to database (with the strategy/script snapshot right away, so an
+      // in-progress or interrupted item shows its real title, topic and script)
       await this.db.saveProductionData(productionData);
+      if (typeof this.db.saveProductionSnapshot === 'function') {
+        await this.db.saveProductionSnapshot(productionData).catch(error =>
+          this.logger.warn(`Could not save early production snapshot: ${error.message}`));
+      }
       
       // Generate video content
       await this.generateVideoContent(productionData);
@@ -487,8 +521,17 @@ class ProductionManagementAgent {
     
     const captionsPath = path.join(__dirname, '..', 'data', 'captions', `${productionData.id}_captions.srt`);
     
-    // Generate SRT captions based on script timing
-    const captions = await this.createSRTCaptions(productionData);
+    // Generate SRT captions based on script timing, stretched to the real
+    // narration length so burned captions stay in sync with the voice.
+    let captions = await this.createSRTCaptions(productionData);
+    try {
+      if (await this.aiVideoGenerator.isUsableAudioFile(productionData.assets.audio?.path)) {
+        const narrationSeconds = await this.aiVideoGenerator.getMediaDuration(productionData.assets.audio.path);
+        captions = scaleSrtToDuration(captions, narrationSeconds);
+      }
+    } catch (error) {
+      this.logger.warn(`Could not align captions to narration length: ${error.message}`);
+    }
     
     await fs.mkdir(path.dirname(captionsPath), { recursive: true });
     await fs.writeFile(captionsPath, captions);
@@ -612,7 +655,10 @@ class ProductionManagementAgent {
           jobId: productionData.jobId,
           productionId: productionData.id,
           estimatedDuration: productionData.estimatedDuration,
-          visualContext: productionData.visualContext || productionData.script?.title
+          visualContext: productionData.visualContext || productionData.script?.title,
+          captionsPath: productionData.assets.captions?.path || null,
+          format: productionData.format || productionData.script?.format || productionData.strategy?.format || null,
+          orientation: productionData.orientation || null
         }
       );
 
@@ -761,4 +807,4 @@ class ProductionManagementAgent {
   }
 }
 
-module.exports = { ProductionManagementAgent };
+module.exports = { ProductionManagementAgent, scaleSrtToDuration };

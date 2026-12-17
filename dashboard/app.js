@@ -287,7 +287,7 @@ function renderPipeline(items) {
     const state = item.schedule_status || item.review_status || item.status;
     const next = nextAction(item);
     return `<article class="pipeline-item" data-open-content="${escapeHTML(item.id)}">
-      <div class="pipeline-title"><strong>${escapeHTML(item.title)}</strong><span>${escapeHTML(item.topic || 'No topic recorded')} · ${formatDate(item.created_at)}</span></div>
+      <div class="pipeline-title"><strong>${escapeHTML(item.title)}</strong><span>${item.hasVideo ? '▶ Video ready · ' : ''}${escapeHTML(item.topic || 'No topic recorded')} · ${formatDate(item.created_at)}</span></div>
       <div class="pipeline-col"><span>State</span><strong>${statusChip(state)}</strong></div>
       <div class="pipeline-col"><span>Quality</span><strong>${qualityScore(item.qualityChecks)} / 100</strong></div>
       <button class="button secondary small">${escapeHTML(next)} →</button>
