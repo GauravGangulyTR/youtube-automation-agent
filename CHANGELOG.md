@@ -14,6 +14,13 @@
 - Free thumbnails: when AI images are unavailable (free Gemini keys return 429 `limit: 0`), a 1280x720 thumbnail is built from a stock/NASA photo with bold title text; the no-quota answer is cached so Gemini images are not retried every scene. Placeholder thumbnails are never uploaded
 - Stock search keeps to the video's niche (space/ocean/earth, or `STOCK_QUERY_HINT`) and can use the keyless NASA Image and Video Library for space topics (`NASA_IMAGES=auto|true|false`)
 - Local TTS logs show per-chunk and total elapsed time, and the model label defaults to `chatterbox` for voice-file narration
+- Gemini `503`/`UNAVAILABLE` and network errors are retried with backoff and a per-request timeout (`AI_REQUEST_TIMEOUT_MS`, `AI_TRANSIENT_MAX_RETRIES`), then fall back to `GEMINI_FALLBACK_MODEL` and finally an installed Ollama model that fits the GPU (`OLLAMA_FALLBACK_MODEL=auto`, `OLLAMA_MAX_MODEL_GB`). Automated runs are deferred instead of publishing template content (`AUTOMATION_ALLOW_TEMPLATE_CONTENT`)
+- Create-video and channel video defaults persist on the server and in the browser across reloads
+- **Autopilot** view: master ON/OFF switch (default OFF), Space channel preset, hot-topic discovery from news feeds, NASA and evergreen ideas into a "Topics to approve" queue, a weekly cadence (3 long videos on Mon/Wed/Sat 19:00 by default) and a quota-aware daily cap (`AUTOPILOT_TICK_MS`)
+- News and NASA sources are read before scripting, and descriptions get a "Sources & further reading" block (`SOURCE_INGEST_ENABLED`, `DESCRIPTION_NASA_LINKS`, `NASA_API_KEY`)
+- Packaging step: the script returns a matching title, 2–4 word thumbnail text and hook; free thumbnails come in 3 curiosity variants to pick from in review (`THUMBNAIL_VARIANTS`), on the most striking stock/NASA photo or a frame of the finished video, never a plain gradient when a real video exists. Older items can use **📸 New photo thumbnails**
+- Auto-Shorts: 2–3 vertical cliffhanger Shorts per long video with burned captions, linking to the long video in the description and a comment, published after it goes live and staggered (`SHORTS_AUTO`, `SHORTS_PER_VIDEO`, `SHORTS_STAGGER_HOURS`, `SHORTS_LINK_COMMENT`); `BURN_CAPTIONS` controls burned captions
+- Disk cleanup: deleting content removes its files; a daily job, the **Clean up now** button and `npm run cleanup [-- --apply]` purge rejected, failed and placeholder media plus orphans and old stock cache (`CLEANUP_ENABLED`, `CLEANUP_REJECTED_AFTER_DAYS`, `STOCK_CACHE_MAX_DAYS`). Approved, scheduled and published items are never touched
 
 ## v2.12.0 — 2026-11-19
 

@@ -34,8 +34,9 @@ It assumes this hardware (any similar laptop works):
 16. [Optional: Ollama as an offline backup](#16-optional-ollama-as-an-offline-backup)
 17. [Updating](#17-updating)
 18. [Getting a real video on the free stack](#18-getting-a-real-video-on-the-free-stack-december-2026-update)
-19. [Troubleshooting](#19-troubleshooting)
-20. [Rules and good practice](#20-rules-and-good-practice)
+19. [Autopilot, Shorts, captions, thumbnails and cleanup](#19-autopilot-shorts-captions-thumbnails-and-cleanup-2027-update)
+20. [Troubleshooting](#20-troubleshooting)
+21. [Rules and good practice](#21-rules-and-good-practice)
 
 ---
 
@@ -651,8 +652,150 @@ The agent's log shows each chunk as it runs, for example `Local TTS chunk 2/4 do
 | `getaddrinfo ENOTFOUND youtube.googleapis.com` or `fetch failed` | The laptop couldn't reach the internet or Google at that moment (Wi-Fi drop, VPN, firewall, DNS). | Check your connection; turn the VPN off or on; try again. YouTube connection is optional. Videos still render without it, and only upload or analytics steps need it. |
 | Narration chunk takes 3+ minutes | Chatterbox is running on the CPU. | Follow Step 4. Also close Ollama, games and heavy browser tabs. |
 | Photos don't match the topic | Search words were too generic. | Set `STOCK_QUERY_HINT=space` and `NASA_IMAGES=auto`. |
+| Thumbnail is just text on a blue background | No stock photo matched the title (older versions stopped there). | Update, then click **📸 New photo thumbnails** in review. It uses photos and frames from the video. |
 
-## 19. Troubleshooting
+## 19. Autopilot, Shorts, captions, thumbnails and cleanup (2027 update)
+
+This update makes the agent run the channel for you while you stay in control. After `git pull` and `npm ci`, restart the agent (`Ctrl+C`, then `npm start`).
+
+### Step 1 — Recover a stuck or interrupted video
+
+A video that stayed on **RUNNING** for hours (for example stuck at step 4 after "Hybrid timeline…") can be recovered:
+
+1. Stop the agent with `Ctrl+C` and start it again with `npm start`. On start, any job that was still "running" is marked **Interrupted**.
+2. Open **Overview → Generation jobs**. Next to the interrupted job, pick the stage to resume from (usually **production**) and click **Resume**. Saved script, narration and images are reused.
+3. Every FFmpeg step now has a hard time limit and progress logging. If the hybrid render stalls, it is killed and the agent falls back to the FFmpeg-only Ken Burns slideshow, so you still get a real MP4. You can force a global limit with `FFMPEG_TIMEOUT_MS` (milliseconds; `0` keeps the per-step defaults).
+4. The final MP4 always contains the narration audio. If an old item in `data\videos` has no sound, click **Regenerate** on it.
+
+### Step 2 — Captions: sidecar vs burned in
+
+| Type | What it is | When it's used |
+| --- | --- | --- |
+| Sidecar `.srt` | A separate caption file uploaded to YouTube as a caption track (viewers can turn it on/off, and YouTube indexes it for search). | Always, for every upload. |
+| Burned-in | Big stylised words drawn onto the video itself. | On by default for Shorts, off for long videos. |
+
+Set `BURN_CAPTIONS=true` to burn captions into long videos too, or `BURN_CAPTIONS=false` to never burn them.
+
+### Step 3 — Clickable, honest thumbnails (free)
+
+- The script step now writes **packaging** at the same time as the script: title, a 2–4 word thumbnail text (for example `TIME STOPS?`) and a hook. The title, thumbnail, first 15 seconds and description all make the same promise, and the script must pay it off.
+- Without paid AI images, the agent builds **3 free thumbnail variants** on a real photo: big yellow/white text, a red circle-and-arrow, and a red banner. The photo comes from stock/NASA searches (title, thumbnail text, then `STOCK_QUERY_HINT` or "galaxy nebula stars" for space topics) or, if none is found, from the most colourful, high-contrast frames of your finished video. You no longer get a plain blue/orange background when a real video exists.
+- In the review window, click the variant you like under the video preview. That thumbnail is uploaded. Set `THUMBNAIL_VARIANTS=1` if you only want one.
+- Older videos with a plain background: open them in review and click **📸 New photo thumbnails**, then pick a variant.
+
+### Step 4 — Shorts from every long video
+
+After each long video renders, the agent cuts **2–3 Shorts** (`SHORTS_PER_VIDEO`, default 3):
+
+- 30–59 second "cliffhanger" moments that tease the answer, 1080×1920 vertical, captions burned in, and a "Full video ↑" hook.
+- Each Short's description contains the long video's link, and a comment with the link is posted when the Short goes live (`SHORTS_LINK_COMMENT=false` turns this off).
+- Shorts only publish **after the long video is live** (so the link exists), one per day (`SHORTS_STAGGER_HOURS=24`).
+- Use **⚡ Make Shorts (auto cliffhangers)** in the review window to make them for older videos. `SHORTS_AUTO=false` turns automatic Shorts off.
+
+Two things YouTube's API does not allow, so do them by hand in YouTube Studio (about 30 seconds per Short):
+
+1. **Pin the link comment:** Studio → Comments → the Short's comment → ⋮ → **Pin**.
+2. **Related video:** Studio → Content → Shorts → open the Short → **Related video** → choose the long video → Save. This adds a tappable link on the Short.
+
+### Step 5 — Videos from the news, with NASA references
+
+- Topics from **News & updates** and **Autopilot** carry their source article. Before writing, the agent reads the article (and, for space topics, up to two matching NASA pages, such as science.nasa.gov pages on black holes, Mars or exoplanets) and writes the script from those facts.
+- The YouTube description gets a **📚 SOURCES & FURTHER READING** block with the article and NASA links, so viewers can read the full information.
+- `DESCRIPTION_NASA_LINKS=false` removes NASA links; `SOURCE_INGEST_ENABLED=false` stops reading articles (faster, but less accurate).
+
+### Step 6 — Set up Autopilot
+
+Autopilot finds hot topics, lets you approve them, and makes the videos on a schedule. It is **OFF** by default so you can test by hand first.
+
+1. Open **Autopilot** in the left menu.
+2. Click **Use Space channel preset**. It sets:
+   - niche: Space & science "What if" explainers;
+   - sources: News feeds, NASA (picture of the day) and evergreen "What if" ideas;
+   - **3 long videos per week, Monday, Wednesday and Saturday at 19:00** (your laptop's time; 7 PM is prime time for an Indian/global audience);
+   - 3 Shorts per long video, at most 1 video per day (safe for the free Gemini quota);
+   - **Require topic approval** on, **Auto-generate approved topics** on, minimum score 55.
+3. Change anything you like (days, time, videos per week) and click **Save**.
+4. Click **Find hot topics now**. Topics appear under **Topics to approve** with a score and source. Click **Approve** on the ones you like (or **Reject**); **Generate now** makes one immediately.
+5. Turn the **Autopilot OFF/ON** switch to **ON**.
+
+From then on, every 10 minutes (`AUTOPILOT_TICK_MS`) it checks whether a slot is due, refreshes the topic list about once a day, and generates the best approved topic. **Publishing still needs your approval**: finished videos wait in **Pipeline** for **Approve & schedule**. Videos upload with `DEFAULT_PRIVACY_STATUS` from `.env` (`private` until you trust it).
+
+The laptop and the agent must be running at the scheduled time. A missed slot runs the next time the agent is on that day.
+
+`NASA_API_KEY` is optional. The built-in `DEMO_KEY` allows about 30 requests an hour, which is plenty; a free personal key is available at https://api.nasa.gov.
+
+### Step 7 — When Gemini is busy: automatic fallbacks
+
+If the main model (`gemini-4-hydrogen`) answers `503 high demand`, `429`, or the network drops, the agent:
+
+1. Retries with increasing waits (`AI_TRANSIENT_MAX_RETRIES=3`), with a 90-second limit per request (`AI_REQUEST_TIMEOUT_MS`).
+2. Tries the fallback Gemini models in `GEMINI_FALLBACK_MODEL` (default `gemini-3.8-flash,gemini-3.5-flash-lite`).
+3. Uses your local **Ollama** model as a last resort. It picks the best installed model that fits your 6 GB GPU (`OLLAMA_MAX_MODEL_GB=6.5`).
+
+Install a suitable model once:
+
+```powershell
+ollama pull qwen3:8b
+```
+
+(`llama3.1:8b` or `gemma3:4b` also work.) **Do not** set `OLLAMA_MODEL` in `.env`: that makes Ollama the main model instead of the backup.
+
+**Can the fallbacks charge you?** Not on a free key. A Google AI Studio key without billing enabled cannot be charged; when the free quota runs out it just returns `429`, and the agent moves on to the next fallback. Ollama runs on your laptop and is free.
+
+For scheduled and Autopilot runs, if every model fails, the job is **deferred** (marked failed with a clear reason) instead of producing a generic template video. Set `AUTOMATION_ALLOW_TEMPLATE_CONTENT=true` only if you want the old behaviour.
+
+### Step 8 — Video defaults are saved
+
+The **Create video** form and the **Channel setup** video settings (provider, visual source, format, length, voice and so on) are now saved on the server and in your browser, so they survive page reloads and restarts.
+
+Settings in `.env` still win: if `.env` contains `VIDEO_PROVIDER`, `VIDEO_GENERATION_MODE` or `VIDEO_CLIP_DURATION`, the dashboard can't change them. Remove those lines to control them from the dashboard.
+
+### Step 9 — Free up disk space
+
+- **Delete** in the review window removes the content and all its local files (video, narration, scene audio, images, thumbnails, captions, Shorts).
+- **Channel setup → Disk cleanup → Clean up now** first shows what it would delete and how many MB it frees, then asks you to confirm.
+- Automatic cleanup runs once a day. It removes files of **rejected, failed and placeholder** videos older than `CLEANUP_REJECTED_AFTER_DAYS` (default 3), unused leftovers, and stock-cache files older than `STOCK_CACHE_MAX_DAYS` (default 30). Turn it off with `CLEANUP_ENABLED=false`.
+- **Approved, scheduled and published videos are never touched.**
+- From PowerShell:
+
+```powershell
+npm run cleanup               # shows what would be deleted
+npm run cleanup -- --apply    # deletes it
+```
+
+### New `.env` settings (all optional)
+
+```ini
+# Reliability
+# AI_REQUEST_TIMEOUT_MS=90000
+# AI_TRANSIENT_MAX_RETRIES=3
+# GEMINI_FALLBACK_MODEL=gemini-3.8-flash,gemini-3.5-flash-lite
+# OLLAMA_FALLBACK_MODEL=auto
+# OLLAMA_MAX_MODEL_GB=6.5
+# AUTOMATION_ALLOW_TEMPLATE_CONTENT=false
+# FFMPEG_TIMEOUT_MS=0
+
+# Captions, Shorts, thumbnails
+# BURN_CAPTIONS=
+# SHORTS_AUTO=true
+# SHORTS_PER_VIDEO=3
+# SHORTS_STAGGER_HOURS=24
+# SHORTS_LINK_COMMENT=true
+# THUMBNAIL_VARIANTS=3
+
+# Autopilot and sources
+# AUTOPILOT_TICK_MS=600000
+# NASA_API_KEY=DEMO_KEY
+# DESCRIPTION_NASA_LINKS=true
+# SOURCE_INGEST_ENABLED=true
+
+# Cleanup
+# CLEANUP_ENABLED=true
+# CLEANUP_REJECTED_AFTER_DAYS=3
+# STOCK_CACHE_MAX_DAYS=30
+```
+
+## 20. Troubleshooting
 
 | Problem | Fix |
 | --- | --- |
@@ -669,7 +812,7 @@ The agent's log shows each chunk as it runs, for example `Local TTS chunk 2/4 do
 | Dashboard won't open | Check the agent window for errors; make sure nothing else uses port 3456. |
 | YouTube sign-in `Error 403: access_denied` | Add your channel's Google account as a test user (section 14). |
 
-## 20. Rules and good practice
+## 21. Rules and good practice
 
 - **Use only your own voice** (or one you have written permission to use).
 - **Use only media you have the rights to.** Pexels is free to use; background music must be royalty-free (for example the YouTube Audio Library).

@@ -1,6 +1,6 @@
 const fs = require('fs').promises;
 const path = require('path');
-const { runFFmpeg } = require('./ffmpeg');
+const { runFFmpeg, getMediaDuration } = require('./ffmpeg');
 const { Logger } = require('./logger');
 const {
   isValidCaptionStyle,
@@ -25,6 +25,133 @@ function truncate(value, maximum) {
   return `${normalized.slice(0, Math.max(0, maximum - 1)).trim()}…`;
 }
 
+const TEASER_TEXT = 'Full answer in the full video ↑';
+const LOCKED_STATUSES = ['approved', 'scheduled', 'uploading', 'published', 'reconciliation_required'];
+
+function wordCount(text = '') {
+  return String(text).split(/\s+/).filter(Boolean).length;
+}
+
+function splitSentences(text = '') {
+  return String(text).replace(/\s+/g, ' ').trim().split(/(?<=[.!?])\s+(?=[A-Z0-9"'“])/).map(item => item.trim()).filter(Boolean);
+}
+
+// Curiosity score for a sentence used as a Short's opening line: questions,
+// "what if"/"imagine" framing, surprising numbers and strong words make
+// viewers stay — and want the payoff in the full video.
+function hookScore(sentence = '') {
+  const text = String(sentence);
+  let score = 0;
+  if (/\?/.test(text)) score += 3;
+  if (/\b(what if|imagine|why|how|secret|never|impossible|strange|shocking|actually|nobody|mystery|wrong)\b/i.test(text)) score += 3;
+  if (/\b\d[\d,.]*\s?(%|percent|times|years|million|billion|trillion|km|miles|light.?years|degrees)?/i.test(text)) score += 2;
+  if (/\b(fastest|biggest|largest|smallest|hottest|coldest|deadliest|first|last|only)\b/i.test(text)) score += 2;
+  const words = wordCount(text);
+  if (words >= 6 && words <= 22) score += 1;
+  return score;
+}
+
+function scriptTextPieces(script = {}) {
+  const pieces = [];
+  const push = (value) => {
+    if (!value) return;
+    if (Array.isArray(value)) { value.forEach(push); return; }
+    if (typeof value === 'object') { push(value.text || value.content || value.script || value.narration); return; }
+    const text = String(value).trim();
+    if (text) pieces.push(text);
+  };
+  push(script.hook);
+  push(script.introduction);
+  for (const section of script.mainContent?.sections || []) push(section.content || section.text || section.script);
+  push(script.conclusion);
+  return pieces;
+}
+
+// Sentence-level timeline for the final video. Uses saved scenes when they
+// carry narration text; otherwise spreads the script over the measured
+// duration by word count (narration speed is close to constant).
+function buildSentenceTimeline(bundle = {}, totalDuration = 0) {
+  const scenes = (bundle.scenes || []).filter(scene => String(scene.scriptText || '').trim());
+  const blocks = scenes.length
+    ? scenes.map(scene => ({ text: scene.scriptText, weight: Math.max(0.5, Number(scene.duration) || wordCount(scene.scriptText) / 2.5) }))
+    : scriptTextPieces(bundle.script || {}).map(text => ({ text, weight: Math.max(0.5, wordCount(text) / 2.5) }));
+  const totalWeight = blocks.reduce((sum, block) => sum + block.weight, 0);
+  if (!totalWeight) return [];
+  const scale = totalDuration > 0 ? totalDuration / totalWeight : 1;
+  const sentences = [];
+  let cursor = 0;
+  for (const block of blocks) {
+    const blockDuration = block.weight * scale;
+    const parts = splitSentences(block.text);
+    const words = parts.reduce((sum, part) => sum + Math.max(1, wordCount(part)), 0) || 1;
+    let local = cursor;
+    for (const part of parts) {
+      const duration = blockDuration * Math.max(1, wordCount(part)) / words;
+      sentences.push({ text: part, start: local, duration });
+      local += duration;
+    }
+    cursor += blockDuration;
+  }
+  return sentences;
+}
+
+// Picks non-overlapping 30–55 s windows that open on the most curious lines
+// and stop at a sentence boundary before the payoff (cliffhanger cut).
+function selectCliffhangerWindows(sentences = [], count = 3, options = {}) {
+  const minSeconds = Number(options.minSeconds || 30);
+  const maxSeconds = Number(options.maxSeconds || 55);
+  if (!sentences.length) return [];
+  const total = sentences[sentences.length - 1].start + sentences[sentences.length - 1].duration;
+  if (total <= minSeconds) {
+    return [{ startSeconds: 0, duration: Math.min(total, 59), sentences, hook: sentences[0].text, score: hookScore(sentences[0].text) }];
+  }
+  const candidates = [];
+  sentences.forEach((sentence, index) => {
+    const chosen = [];
+    let duration = 0;
+    for (let next = index; next < sentences.length; next++) {
+      if (duration + sentences[next].duration > maxSeconds) break;
+      chosen.push(sentences[next]);
+      duration += sentences[next].duration;
+      if (duration >= minSeconds && next + 1 < sentences.length && /\?|but|until|except|however|turns out|here's/i.test(sentences[next + 1].text)) break;
+    }
+    if (duration < minSeconds) return;
+    const endsBeforeFinale = index + chosen.length < sentences.length;
+    candidates.push({
+      startSeconds: sentence.start,
+      duration,
+      sentences: chosen,
+      hook: sentence.text,
+      score: hookScore(sentence.text) + (endsBeforeFinale ? 1 : 0) + (index === 0 ? 2 : 0)
+    });
+  });
+  candidates.sort((a, b) => b.score - a.score || a.startSeconds - b.startSeconds);
+  const picked = [];
+  for (const candidate of candidates) {
+    const end = candidate.startSeconds + candidate.duration;
+    if (picked.some(item => candidate.startSeconds < item.startSeconds + item.duration && end > item.startSeconds)) continue;
+    picked.push(candidate);
+    if (picked.length >= count) break;
+  }
+  return picked.sort((a, b) => a.startSeconds - b.startSeconds);
+}
+
+const PARENT_PLACEHOLDER = '(link added when the full video goes live)';
+
+function linkParentInDescription(description = '', parentUrl = '') {
+  const text = String(description || '');
+  if (!parentUrl) return text;
+  if (text.includes(PARENT_PLACEHOLDER)) return text.split(PARENT_PLACEHOLDER).join(parentUrl).slice(0, 5000);
+  if (text.includes(parentUrl)) return text;
+  return `${text}\n\nWatch the full video: ${parentUrl}`.slice(0, 5000);
+}
+
+function shortTitle(hook, fallback) {
+  const suffix = ' (Full video ↑)';
+  const base = String(hook || fallback || 'Watch this').replace(/\s+/g, ' ').trim().replace(/[.!]+$/, '');
+  return `${truncate(base, 100 - suffix.length)}${suffix}`;
+}
+
 class ShortsRepurposingService {
   constructor(db, publishing, options = {}) {
     this.db = db;
@@ -34,6 +161,79 @@ class ShortsRepurposingService {
     this.width = Number(options.width || 1080);
     this.height = Number(options.height || 1920);
     this.runFFmpeg = options.runFFmpeg || runFFmpeg;
+  }
+
+  // One-click / automatic Shorts: 2–3 cliffhanger cuts from a finished long
+  // video. Unlike propose(), this works from the narration text even when the
+  // per-scene rows are incomplete (stock/hybrid renders), and renders each
+  // clip immediately so they are ready for review.
+  async autoCreate(productionId, input = {}) {
+    const bundle = await this.requireSource(productionId);
+    const existing = await this.db.listShortClips(productionId);
+    if (existing.some(clip => LOCKED_STATUSES.includes(clip.status))) {
+      const error = new Error('Approved, scheduled, or published Shorts cannot be replaced');
+      error.status = 409;
+      throw error;
+    }
+    if (existing.length && input.replace !== true) return existing;
+    const count = Math.round(clamp(input.count || process.env.SHORTS_PER_VIDEO || 3, 1, 5));
+    const totalDuration = await this.sourceDuration(bundle);
+    const sentences = buildSentenceTimeline(bundle, totalDuration);
+    const windows = selectCliffhangerWindows(sentences, count);
+    if (!windows.length) {
+      const error = new Error('No narration text found to cut Shorts from');
+      error.status = 409;
+      throw error;
+    }
+    const sourceTitle = bundle.editorData?.title || bundle.seo?.title || bundle.script?.title || bundle.strategy?.topic || 'the full video';
+    const baseTime = this.nextPublishBase(bundle);
+    const staggerHours = Math.max(1, Number(process.env.SHORTS_STAGGER_HOURS || 24));
+    const captionStyle = isValidCaptionStyle(input.captionStyle) ? input.captionStyle : 'kinetic-pop';
+    const parentUrl = bundle.schedule?.youtube_url || bundle.schedule?.youtubeUrl || '';
+    const clips = windows.map((window, position) => ({
+      productionId,
+      position,
+      title: shortTitle(window.hook, sourceTitle),
+      description: truncate([
+        `${window.hook}`,
+        `The answer is in the full video: ${parentUrl || PARENT_PLACEHOLDER}`,
+        `From: ${sourceTitle}`,
+        '#Shorts'
+      ].join('\n\n'), 5000),
+      tags: [...new Set([...(bundle.seo?.tags || []), 'Shorts'])].slice(0, 15),
+      sourceSceneIds: [],
+      startSeconds: Number(window.startSeconds.toFixed(2)),
+      duration: Number(Math.min(59 - 3, window.duration).toFixed(2)),
+      layout: 'blur',
+      captionStyle,
+      rationale: `Auto cliffhanger cut (hook score ${window.score}) that stops before the payoff and points to the full video.`,
+      status: 'proposed',
+      publishTime: new Date(baseTime.getTime() + position * staggerHours * 3600000).toISOString(),
+      privacyStatus: 'private',
+      inheritedEvidence: {}
+    }));
+    const saved = await this.db.replaceShortClips(productionId, clips);
+    if (input.render === false) return saved;
+    const rendered = [];
+    for (const clip of saved) {
+      try {
+        rendered.push(await this.render(productionId, clip.id));
+      } catch (error) {
+        this.logger.warn(`Short ${clip.position + 1} render failed: ${error.message}`);
+        rendered.push(await this.db.getShortClip(clip.id));
+      }
+    }
+    return rendered;
+  }
+
+  async sourceDuration(bundle) {
+    const known = Number(bundle.assets?.finalVideo?.duration);
+    if (known > 0) return known;
+    try {
+      const measured = await getMediaDuration(bundle.assets.finalVideo.path);
+      if (measured > 0) return measured;
+    } catch (_error) { /* fall through */ }
+    return Number(bundle.script?.duration) || 60;
   }
 
   async propose(productionId, input = {}) {
@@ -178,16 +378,33 @@ class ShortsRepurposingService {
     }
     const sourceVideo = bundle.assets?.finalVideo?.path;
     await this.requireFile(sourceVideo, 'The approved source MP4 is missing');
-    const sourceScenes = (bundle.scenes || []).filter(scene => clip.sourceSceneIds.includes(scene.id));
+    const autoCut = !clip.sourceSceneIds.length;
+    const teaserSeconds = autoCut ? 2.5 : 0;
+    let sourceScenes;
+    if (autoCut) {
+      const windowEnd = clip.startSeconds + clip.duration;
+      const sentences = buildSentenceTimeline(bundle, await this.sourceDuration(bundle))
+        .filter(item => item.start + item.duration > clip.startSeconds + 0.05 && item.start < windowEnd - 0.05);
+      sourceScenes = [
+        ...sentences.map(item => ({
+          scriptText: item.text,
+          duration: Math.max(0.3, Math.min(windowEnd, item.start + item.duration) - Math.max(clip.startSeconds, item.start))
+        })),
+        { scriptText: TEASER_TEXT, duration: teaserSeconds }
+      ];
+    } else {
+      sourceScenes = (bundle.scenes || []).filter(scene => clip.sourceSceneIds.includes(scene.id));
+    }
     if (!sourceScenes.length) throw new Error('The selected source scenes no longer exist');
 
     const directory = path.join(this.dataRoot, productionId);
     await fs.mkdir(directory, { recursive: true });
     const outputPath = path.join(directory, `${clip.id}.mp4`);
     const captionStyle = isValidCaptionStyle(clip.captionStyle) ? clip.captionStyle : 'kinetic-pop';
+    const outputDuration = clip.duration + teaserSeconds;
     const captionArtifacts = await writeCaptionArtifacts(
       sourceScenes,
-      clip.duration,
+      outputDuration,
       path.join(directory, clip.id),
       { styleId: captionStyle, width: this.width, height: this.height }
     );
@@ -195,14 +412,16 @@ class ShortsRepurposingService {
     await this.db.updateShortClip(clip.id, { status: 'rendering', error: null });
 
     try {
-      const filter = this.videoFilter(clip.layout, captionArtifacts.burnPath, captionStyle);
+      const filter = this.videoFilter(clip.layout, captionArtifacts.burnPath, captionStyle, { padSeconds: teaserSeconds });
       await this.runFFmpeg([
-        '-y', '-ss', String(clip.startSeconds), '-i', sourceVideo, '-t', String(clip.duration),
+        '-y', '-ss', String(clip.startSeconds), '-t', String(clip.duration), '-i', sourceVideo,
         '-filter_complex', filter, '-map', '[shortv]', '-map', '0:a:0?',
+        ...(teaserSeconds ? ['-af', `apad=pad_dur=${teaserSeconds}`] : []),
+        '-t', String(outputDuration),
         '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21',
-        '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', '-shortest', outputPath
-      ]);
-      await this.runFFmpeg(['-v', 'error', '-i', outputPath, '-f', 'null', '-']);
+        '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', outputPath
+      ], { timeoutMs: 180000 + outputDuration * 8000 });
+      await this.runFFmpeg(['-v', 'error', '-i', outputPath, '-f', 'null', '-'], { timeoutMs: 120000 });
       const stats = await fs.stat(outputPath);
       if (!stats.isFile() || stats.size <= 0) throw new Error('FFmpeg returned an empty Short');
       return this.db.updateShortClip(clip.id, {
@@ -215,23 +434,25 @@ class ShortsRepurposingService {
     }
   }
 
-  videoFilter(layout, captionsPath, captionStyle = 'kinetic-pop') {
+  videoFilter(layout, captionsPath, captionStyle = 'kinetic-pop', options = {}) {
     const subtitles = buildBurnFilter(captionsPath, captionStyle);
+    const pad = Number(options.padSeconds) > 0 ? `tpad=stop_mode=clone:stop_duration=${Number(options.padSeconds)},` : '';
+    const source = `[0:v]${pad}setsar=1,`;
     if (layout === 'crop') {
-      return `[0:v]scale=${this.width}:${this.height}:force_original_aspect_ratio=increase,crop=${this.width}:${this.height},${subtitles},fps=30,format=yuv420p[shortv]`;
+      return `${source}scale=${this.width}:${this.height}:force_original_aspect_ratio=increase,crop=${this.width}:${this.height},${subtitles},fps=30,format=yuv420p[shortv]`;
     }
     if (layout === 'stacked') {
       const foregroundHeight = Math.round(this.height * 0.56);
       const y = Math.round(this.height * 0.13);
-      return `[0:v]split=2[bg][fg];` +
+      return `${source}split=2[bg][fg];` +
         `[bg]scale=${this.width}:${this.height}:force_original_aspect_ratio=increase,crop=${this.width}:${this.height},boxblur=28:3[soft];` +
         `[fg]scale=${this.width}:${foregroundHeight}:force_original_aspect_ratio=decrease[front];` +
-        `[soft][front]overlay=(W-w)/2:${y},${subtitles},fps=30,format=yuv420p[shortv]`;
+        `[soft][front]overlay=(W-w)/2:${y},${subtitles},setsar=1,fps=30,format=yuv420p[shortv]`;
     }
-    return `[0:v]split=2[bg][fg];` +
+    return `${source}split=2[bg][fg];` +
       `[bg]scale=${this.width}:${this.height}:force_original_aspect_ratio=increase,crop=${this.width}:${this.height},boxblur=28:3[soft];` +
       `[fg]scale=${this.width}:${this.height}:force_original_aspect_ratio=decrease[front];` +
-      `[soft][front]overlay=(W-w)/2:(H-h)/2,${subtitles},fps=30,format=yuv420p[shortv]`;
+      `[soft][front]overlay=(W-w)/2:(H-h)/2,${subtitles},setsar=1,fps=30,format=yuv420p[shortv]`;
   }
 
   buildCaptions(scenes, duration) {
@@ -252,7 +473,7 @@ class ShortsRepurposingService {
       error.status = 409;
       throw error;
     }
-    const evidence = this.inheritedEvidence(bundle);
+    const evidence = this.inheritedEvidence(bundle, { autoCut: !clip.sourceSceneIds.length });
     if (!evidence.ready) {
       const error = new Error(`Source evidence is incomplete: ${evidence.blockingReasons.join(', ')}`);
       error.status = 409;
@@ -269,9 +490,7 @@ class ShortsRepurposingService {
     const privacyStatus = input.privacyStatus || clip.privacyStatus || 'private';
     if (!['private', 'unlisted', 'public'].includes(privacyStatus)) throw new Error('Short privacy is invalid');
     const parentUrl = bundle.schedule?.youtube_url || bundle.schedule?.youtubeUrl;
-    const description = parentUrl && !clip.description.includes(parentUrl)
-      ? `${clip.description}\n\nWatch the full video: ${parentUrl}`.slice(0, 5000)
-      : clip.description;
+    const description = linkParentInDescription(clip.description, parentUrl);
     const audio = bundle.assets?.audio || {};
     const schedule = await this.publishing.scheduleContent({
       id: clip.id,
@@ -307,13 +526,15 @@ class ShortsRepurposingService {
     });
   }
 
-  inheritedEvidence(bundle) {
+  inheritedEvidence(bundle, options = {}) {
     const blockingReasons = [];
     if (bundle.review_status !== 'approved') blockingReasons.push('source approval');
     if (!['verified', 'not_required'].includes(bundle.provenance?.status || 'not_required')) blockingReasons.push('provenance review');
     const unlicensed = (bundle.scenes || []).filter(scene => scene.assetOrigin === 'uploaded' && !scene.rightsConfirmed);
     if (unlicensed.length) blockingReasons.push('media rights');
-    const stale = (bundle.scenes || []).filter(scene =>
+    // Auto-cut Shorts reuse the approved final MP4 directly, so per-scene
+    // editor rows (often absent for stock/hybrid renders) are not required.
+    const stale = options.autoCut ? [] : (bundle.scenes || []).filter(scene =>
       !['ready'].includes(scene.status) || !['current', 'intentional_silence'].includes(scene.narrationStatus)
     );
     if (stale.length) blockingReasons.push('current scene evidence');
@@ -372,4 +593,4 @@ class ShortsRepurposingService {
   }
 }
 
-module.exports = { ShortsRepurposingService, LAYOUTS };
+module.exports = { ShortsRepurposingService, LAYOUTS, buildSentenceTimeline, selectCliffhangerWindows, hookScore, shortTitle, linkParentInDescription };

@@ -27,6 +27,61 @@ function isRateLimitError(error) {
   return /RESOURCE_EXHAUSTED|rate.?limit|too many requests/i.test(message);
 }
 
+// Server overload (Gemini 503 "high demand"), gateway errors and flaky
+// networks are temporary: retry them with backoff instead of falling back to
+// template content on the first hiccup.
+function isTransientError(error) {
+  if (!error) return false;
+  const status = Number(error.status ?? error.response?.status ?? (Number.isFinite(Number(error.code)) ? error.code : NaN));
+  if ([500, 502, 503, 504].includes(status)) return true;
+  const code = String(error.code || error.cause?.code || '');
+  if (/^(ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|EPIPE|UND_ERR_\w+|AI_REQUEST_TIMEOUT)$/.test(code)) return true;
+  const message = `${error.message || ''} ${error.cause?.message || ''}`;
+  return /\bUNAVAILABLE\b|high demand|overloaded|try again later|fetch failed|socket hang up|network error|timed? ?out|INTERNAL|Bad Gateway|Service Unavailable|Gateway Timeout/i.test(message);
+}
+
+// Errors where trying a different model can help (quota, overload, network,
+// unknown model, empty output) — not content/safety blocks.
+function isFallbackWorthy(error) {
+  if (!error) return false;
+  if (isRateLimitError(error) || isTransientError(error)) return true;
+  const status = Number(error.status ?? error.response?.status);
+  if ([401, 403, 404].includes(status)) return true;
+  return /insufficient_quota|billing|quota|not found|is not supported|returned an empty response|No AI text provider/i.test(String(error.message || ''));
+}
+
+// Best installed Ollama model for long-form writing that still fits a 6 GB
+// laptop GPU (Q4 8B ≈ 5 GB). Falls back to the largest installed chat model
+// under OLLAMA_MAX_MODEL_GB.
+const LOCAL_MODEL_PREFERENCE = ['qwen3:8b', 'llama3.1:8b', 'qwen2.5:7b', 'gemma3:4b', 'qwen3:4b', 'llama3.2:3b', 'llama3.2', 'phi4-mini', 'gemma3:1b', 'llama3.2:1b'];
+
+function pickLocalModel(models = []) {
+  const maxBytes = Number(process.env.OLLAMA_MAX_MODEL_GB || 6.5) * 1024 ** 3;
+  const usable = models
+    .filter(item => item && item.name && !/embed|bge|nomic|minilm|whisper|llava|vision/i.test(item.name))
+    .filter(item => !(Number(item.size) > maxBytes));
+  if (!usable.length) return null;
+  const names = usable.map(item => item.name);
+  for (const preferred of LOCAL_MODEL_PREFERENCE) {
+    const match = names.find(name => name === preferred || name === `${preferred}:latest` || name.startsWith(`${preferred}-`));
+    if (match) return match;
+  }
+  return usable.slice().sort((a, b) => Number(b.size || 0) - Number(a.size || 0))[0].name;
+}
+
+function withTimeout(promise, ms, label) {
+  if (!(ms > 0)) return promise;
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const error = new Error(`${label || 'AI request'} timed out after ${Math.round(ms / 1000)}s`);
+      error.code = 'AI_REQUEST_TIMEOUT';
+      reject(error);
+    }, ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 // Gemini puts "retryDelay": "17s" in the error details; OpenAI-compatible
 // APIs send a Retry-After header (seconds).
 function rateLimitDelayMs(error) {
@@ -142,14 +197,27 @@ class AITextService {
   }
 
   // Retries 429 / RESOURCE_EXHAUSTED with exponential backoff, honouring the
-  // provider's suggested delay. Free tiers allow only a few requests a minute.
+  // provider's suggested delay, plus temporary 5xx / network failures. Every
+  // attempt is bounded by AI_REQUEST_TIMEOUT_MS so a dead connection cannot
+  // stall a pipeline stage for minutes.
   async _withRateLimitRetry(operation) {
     const maxRetries = envInt('AI_RATE_LIMIT_MAX_RETRIES', 3);
     const baseMs = envInt('AI_RATE_LIMIT_BASE_MS', 15000);
+    const transientRetries = envInt('AI_TRANSIENT_MAX_RETRIES', 3);
+    const transientBaseMs = envInt('AI_TRANSIENT_BASE_MS', 5000);
+    const timeoutMs = envInt('AI_REQUEST_TIMEOUT_MS', 90000);
+    let transientAttempts = 0;
     for (let attempt = 0; ; attempt++) {
       try {
-        return await operation();
+        return await withTimeout(Promise.resolve().then(operation), timeoutMs, `${this.providerName || 'AI'} request`);
       } catch (error) {
+        if (!isRateLimitError(error) && isTransientError(error) && transientAttempts < transientRetries) {
+          const delay = Math.min(transientBaseMs * 2 ** transientAttempts, RATE_LIMIT_MAX_DELAY_MS);
+          transientAttempts++;
+          this.logger.warn(`${this.providerName || 'AI provider'} temporarily unavailable (${String(error.message || error).slice(0, 120)}); retry ${transientAttempts}/${transientRetries} in ${Math.round(delay / 1000)}s`);
+          await this.sleep(delay);
+          continue;
+        }
         if (!isRateLimitError(error) || attempt >= maxRetries || /per.?day|PerDay|daily/i.test(String(error.message || ''))) {
           throw error;
         }
@@ -159,6 +227,20 @@ class AITextService {
         await this.sleep(delay);
       }
     }
+  }
+
+  // Secondary Gemini models (each has its own free-tier quota bucket) tried
+  // in order once the primary has exhausted its retries.
+  // GEMINI_FALLBACK_MODEL accepts a comma-separated list; off disables it.
+  get geminiFallbackModels() {
+    const configured = String(process.env.GEMINI_FALLBACK_MODEL || '').trim();
+    if (/^(off|none|false)$/i.test(configured)) return [];
+    const list = (configured || 'gemini-3.8-flash,gemini-3.5-flash-lite').split(',').map(item => item.trim()).filter(Boolean);
+    return [...new Set(list)];
+  }
+
+  get geminiFallbackModel() {
+    return this.geminiFallbackModels[0] || null;
   }
 
   async _geminiGenerate(request, grounding) {
@@ -240,7 +322,12 @@ class AITextService {
   }
 
   _initOpenAICompatible(preset, apiKey, model) {
-    this.client = new OpenAI({ apiKey, baseURL: preset.baseURL });
+    this.client = new OpenAI({
+      apiKey,
+      baseURL: preset.baseURL,
+      timeout: envInt('AI_REQUEST_TIMEOUT_MS', 90000),
+      maxRetries: 0
+    });
     this.model = model || preset.defaultModel;
     this.providerName = preset.name;
     this.logger.info(`${preset.name} initialized (model: ${this.model})`);
@@ -259,6 +346,75 @@ class AITextService {
   }
 
   async generateText(prompt, options = {}) {
+    try {
+      return await this._generatePrimary(prompt, options);
+    } catch (error) {
+      if (options.noLocalFallback || this.isLocalProvider || !isFallbackWorthy(error)) throw error;
+      const local = await this._resolveLocalFallback();
+      if (!local) throw error;
+      this.logger.warn(`${this.providerName} failed (${String(error.message || error).slice(0, 120)}); falling back to local Ollama model ${local.model}`);
+      try {
+        return await this._generateLocal(local, prompt, options);
+      } catch (localError) {
+        this.logger.warn(`Local Ollama fallback failed: ${localError.message}`);
+        throw error;
+      }
+    }
+  }
+
+  get isLocalProvider() {
+    return /Ollama|Local/i.test(this.providerName || '');
+  }
+
+  // Last-resort fallback to the user's own Ollama install (free, offline).
+  // OLLAMA_FALLBACK_MODEL=auto (default) picks the best installed model that
+  // fits a small laptop GPU; set a model name to force one, or off to disable.
+  async _resolveLocalFallback() {
+    const configured = String(process.env.OLLAMA_FALLBACK_MODEL || 'auto').trim();
+    if (/^(off|none|false|0)$/i.test(configured)) return null;
+    const baseURL = String(process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434/v1').replace(/\/+$/, '');
+    if (this._localFallback && this._localFallback.checkedAt > Date.now() - 300000) return this._localFallback.value;
+    let value = null;
+    try {
+      const response = await withTimeout(
+        fetch(`${baseURL.replace(/\/v1$/, '')}/api/tags`),
+        envInt('OLLAMA_PROBE_TIMEOUT_MS', 2500),
+        'Ollama probe'
+      );
+      if (response.ok) {
+        const data = await response.json();
+        const model = /^auto$/i.test(configured) ? pickLocalModel(data.models || []) : configured;
+        if (model) value = { model, baseURL };
+      }
+    } catch (_error) {
+      value = null;
+    }
+    this._localFallback = { checkedAt: Date.now(), value };
+    return value;
+  }
+
+  async _generateLocal(local, prompt, options = {}) {
+    if (!this._localClient || this._localClient.baseURL !== local.baseURL) {
+      this._localClient = new OpenAI({
+        apiKey: process.env.LOCAL_LLM_API_KEY || 'local-no-key',
+        baseURL: local.baseURL,
+        timeout: envInt('OLLAMA_FALLBACK_TIMEOUT_MS', 600000),
+        maxRetries: 0
+      });
+    }
+    const response = await this._localClient.chat.completions.create({
+      model: local.model,
+      messages: [{ role: 'user', content: prompt }],
+      temperature: options.temperature ?? 0.7,
+      max_tokens: Math.max(options.maxTokens || 2048, 1024)
+    });
+    const content = response?.choices?.[0]?.message?.content;
+    const text = typeof content === 'string' ? content.replace(/<think>[\s\S]*?<\/think>/gi, '').trim() : '';
+    if (!text) throw new Error(`Ollama model ${local.model} returned an empty response`);
+    return text;
+  }
+
+  async _generatePrimary(prompt, options = {}) {
     const model = options.model || this.model;
     const maxTokens = options.maxTokens || 2048;
     const temperature = options.temperature ?? 0.7;
@@ -268,7 +424,28 @@ class AITextService {
       if (!/^gemini-(?:3\.(?:[5-9]|\d{2,})|[4-9]|\d{2,})[.-]/.test(model)) config.temperature = temperature;
       const grounding = Boolean(options.grounding) && this.searchGroundingEnabled;
       if (!grounding) this.lastGrounding = null;
-      let response = await this._geminiGenerate({ model, contents: prompt, config }, grounding);
+      let response;
+      let usedModel = model;
+      try {
+        response = await this._geminiGenerate({ model, contents: prompt, config }, grounding);
+      } catch (error) {
+        if (!isFallbackWorthy(error)) throw error;
+        let lastError = error;
+        for (const fallback of this.geminiFallbackModels.filter(item => item !== model)) {
+          this.logger.warn(`Gemini ${usedModel} unavailable (${String(lastError.message || lastError).slice(0, 120)}); trying fallback model ${fallback}`);
+          const fallbackConfig = { maxOutputTokens: maxTokens };
+          if (!/^gemini-(?:3\.(?:[5-9]|\d{2,})|[4-9]|\d{2,})[.-]/.test(fallback)) fallbackConfig.temperature = temperature;
+          usedModel = fallback;
+          try {
+            response = await this._geminiGenerate({ model: fallback, contents: prompt, config: fallbackConfig }, grounding);
+            break;
+          } catch (fallbackError) {
+            lastError = fallbackError;
+            if (!isFallbackWorthy(fallbackError)) throw fallbackError;
+          }
+        }
+        if (!response) throw lastError;
+      }
       let text = response && response.text;
 
       // Thinking models (gemini-3.x flash/pro) count thoughts against
@@ -277,7 +454,7 @@ class AITextService {
       if (!this._hasText(text) && this._geminiFinishReason(response) === 'MAX_TOKENS') {
         const retryTokens = Math.max(maxTokens * 4, GEMINI_THINKING_RETRY_MIN_TOKENS);
         response = await this._geminiGenerate({
-          model,
+          model: usedModel,
           contents: prompt,
           config: { ...config, maxOutputTokens: retryTokens },
         }, grounding);
@@ -391,4 +568,4 @@ class AITextService {
   }
 }
 
-module.exports = { AITextService, PROVIDERS, GEMINI_MODELS, GEMINI_DEFAULT_MODEL, isRateLimitError, rateLimitDelayMs };
+module.exports = { AITextService, PROVIDERS, GEMINI_MODELS, GEMINI_DEFAULT_MODEL, isRateLimitError, isTransientError, rateLimitDelayMs, pickLocalModel };

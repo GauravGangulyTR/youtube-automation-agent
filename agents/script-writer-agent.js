@@ -82,7 +82,8 @@ class ScriptWriterAgent {
         metadata: {
           strategy: strategy,
           generatedAt: new Date().toISOString(),
-          version: '1.0'
+          version: '1.0',
+          generationSource: 'template'
         }
       };
 
@@ -110,6 +111,8 @@ class ScriptWriterAgent {
 Return only valid JSON with this exact shape:
 {
   "title": "compelling title under 100 characters",
+  "thumbnailText": "2-4 word curiosity text for the thumbnail, NOT the title (e.g. 'TIME STOPS?', 'IT NEVER ENDS')",
+  "thumbnailTextAlternates": ["second 2-4 word option", "third 2-4 word option"],
   "hook": "opening hook in one sentence",
   "sections": [
     { "title": "section title", "content": ["spoken script bullet"], "duration": 60 }
@@ -135,7 +138,9 @@ Channel constraints: ${strategy.channelConstraints || 'none beyond the factual-s
 Preferred call to action: ${strategy.callToAction || 'invite the viewer to subscribe'}
 Keywords: ${(strategy.keywords || []).join(', ')}
 Research sources: ${JSON.stringify(strategy.researchSources || [])}
-Avoid fabricated statistics, unsupported claims, and fake urgency. List every externally verifiable factual claim in claims. Use only exact URLs from Research sources; use an empty sourceUrls array when the supplied sources do not support a claim.${this.aiTextService.searchGroundingEnabled ? '\nUse Google Search to check that facts are current as of today; prefer leaving out a claim over stating one you could not verify.' : ''}`;
+When Research sources include summary, keyPoints or excerpt text, build the script from those facts (the news story or NASA page the video is about) and explain them in plain language; you may add widely known background science, but never invent new numbers, quotes or events.
+Avoid fabricated statistics, unsupported claims, and fake urgency. List every externally verifiable factual claim in claims. Use only exact URLs from Research sources; use an empty sourceUrls array when the supplied sources do not support a claim.
+Packaging: the title, thumbnailText, hook and the first 15 seconds of the first section must all make the SAME curiosity promise (curiosity-driven but honest, never misleading), and the script must clearly pay that promise off before the end.${this.aiTextService.searchGroundingEnabled ? '\nUse Google Search to check that facts are current as of today; prefer leaving out a claim over stating one you could not verify.' : ''}`;
 
     try {
       const response = await this.aiTextService.generateText(prompt, {
@@ -152,8 +157,14 @@ Avoid fabricated statistics, unsupported claims, and fake urgency. List every ex
       }
 
       this.logger.info(`Using AI script generation via ${this.aiTextService.providerName}`);
+      const thumbnailTexts = [parsed.thumbnailText, ...(Array.isArray(parsed.thumbnailTextAlternates) ? parsed.thumbnailTextAlternates : [])]
+        .map(text => String(text || '').replace(/\s+/g, ' ').trim().split(' ').slice(0, 5).join(' ').slice(0, 40))
+        .filter(Boolean)
+        .filter((text, index, list) => list.findIndex(other => other.toLowerCase() === text.toLowerCase()) === index)
+        .slice(0, 3);
       return {
         title: String(parsed.title).slice(0, 100),
+        ...(thumbnailTexts.length ? { thumbnailText: thumbnailTexts[0], thumbnailTexts } : {}),
         hook: this.normalizeAIHook(parsed.hook),
         introduction: await this.generateIntroduction(strategy),
         mainContent: {

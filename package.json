@@ -8,6 +8,7 @@
   },
   "scripts": {
     "start": "node index.js",
+    "cleanup": "node scripts/cleanup.js",
     "demo": "node index.js --demo",
     "mcp": "node mcp/server.js",
     "setup": "node setup.js",

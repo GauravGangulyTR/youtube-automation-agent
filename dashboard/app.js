@@ -815,6 +815,9 @@ function renderOperator(strategy, runs, system) {
 
 function populateSettings(profile = {}, settings = {}, providers = []) {
   const form = $('#profile-form');
+  // The dashboard refreshes every few seconds; never overwrite edits the user
+  // has not saved yet.
+  if (ui.profileDirty) return;
   const mapping = {
     channelName: profile.channel_name,
     goal: profile.goal,
@@ -857,6 +860,7 @@ function switchView(view) {
     pipeline: ['CONTENT OPERATIONS', 'From idea to published.'],
     radar: ['OUTLIER RADAR', 'Find proven demand before producing.'],
     news: ['NEWS & UPDATES', 'Cover what just happened, with sources.'],
+    autopilot: ['AUTOPILOT', 'Hot topics in, approved videos out.'],
     calendar: ['EDITORIAL PLANNING', 'Plan before you generate.'],
     analytics: ['PERFORMANCE', 'Turn results into the next move.'],
     engagement: ['AUDIENCE ENGAGEMENT', 'Talk with the people watching.'],
@@ -869,6 +873,97 @@ function switchView(view) {
   // Loaded on demand rather than in the 8-second dashboard poll to spare API quota.
   if (view === 'analytics') loadChannelSnapshot();
   if (view === 'news' && !ui.newsLoaded) loadNews();
+  if (view === 'autopilot') loadAutopilot();
+}
+
+const AUTOPILOT_STATUS_LABELS = {
+  proposed: 'Waiting for you', approved: 'Approved · queued', generating: 'Generating…',
+  done: 'Video made', failed: 'Failed', rejected: 'Rejected'
+};
+
+function fillAutopilotForm(config) {
+  const form = $('#autopilot-form');
+  if (!form || ui.autopilotDirty) return;
+  form.niche.value = config.niche || '';
+  form.keywords.value = (config.keywords || []).join(', ');
+  form.longPerWeek.value = config.longPerWeek;
+  form.days.value = (config.days || []).join(',');
+  form.time.value = config.time || '19:00';
+  form.maxDailyRuns.value = config.maxDailyRuns;
+  form.style.value = config.style;
+  form.length.value = config.length;
+  form.shortsPerLong.value = config.shortsPerLong;
+  form.minScore.value = config.minScore;
+  form.src_news.checked = config.sources?.news !== false;
+  form.src_nasa.checked = config.sources?.nasa !== false;
+  form.src_evergreen.checked = config.sources?.evergreen !== false;
+  form.requireTopicApproval.checked = config.requireTopicApproval !== false;
+  form.autoGenerateApproved.checked = config.autoGenerateApproved !== false;
+}
+
+function renderAutopilot(result) {
+  const { config, state, topics = [], nextSlot } = result;
+  const toggle = $('#autopilot-enabled');
+  if (toggle) toggle.checked = config.enabled === true;
+  const label = $('#autopilot-enabled-label');
+  if (label) label.textContent = config.enabled ? 'Autopilot ON' : 'Autopilot OFF';
+  const status = $('#autopilot-status');
+  if (status) {
+    const waiting = topics.filter(topic => topic.status === 'proposed').length;
+    const approved = topics.filter(topic => topic.status === 'approved').length;
+    status.textContent = config.enabled
+      ? `ON — next generation slot ${nextSlot ? new Date(nextSlot).toLocaleString() : 'not scheduled'}. ${approved} approved topic(s) queued, ${waiting} waiting for your approval.${state?.lastError ? ` Last problem: ${state.lastError}` : ''}`
+      : `OFF — nothing is generated automatically. Test with "Find hot topics now" and the Generate button, then switch it ON. ${waiting} topic(s) waiting for approval.`;
+  }
+  fillAutopilotForm(config);
+  const list = $('#autopilot-topics');
+  if (!list) return;
+  const visible = topics.filter(topic => topic.status !== 'rejected').slice(0, 60);
+  list.innerHTML = visible.length ? visible.map(topic => `<article class="panel radar-card">
+      <div class="radar-card-head">
+        <div class="radar-badges"><span class="status">${escapeHTML(AUTOPILOT_STATUS_LABELS[topic.status] || topic.status)}</span><span class="outlier-badge">${escapeHTML(topic.source)}</span></div>
+        <strong class="radar-score">${Number(topic.score || 0)}<span>/100</span></strong>
+      </div>
+      <h3>${escapeHTML(topic.topic)}</h3>
+      ${topic.originalTitle ? `<p class="meta-line">From: ${escapeHTML(topic.originalTitle)}</p>` : ''}
+      ${topic.angle ? `<p class="radar-angle">${escapeHTML(topic.angle)}</p>` : ''}
+      ${topic.error ? `<p class="meta-line">${escapeHTML(topic.error)}</p>` : ''}
+      <div class="meta-line">${topic.breakdown ? `Niche ${topic.breakdown.nicheFit} · Fresh ${topic.breakdown.freshness} · Curiosity ${topic.breakdown.curiosity}` : ''}${topic.sourceUrl ? ` · <a class="source-link" href="${escapeHTML(topic.sourceUrl)}" target="_blank" rel="noopener noreferrer">Source ↗</a>` : ''}</div>
+      <div class="radar-actions">
+        ${['proposed', 'failed'].includes(topic.status) ? `<button type="button" class="button primary small" data-autopilot-action="approve" data-id="${escapeHTML(topic.id)}">Approve</button>` : ''}
+        ${['proposed', 'approved', 'failed'].includes(topic.status) ? `<button type="button" class="button secondary small" data-autopilot-action="generate" data-id="${escapeHTML(topic.id)}">Generate now</button>` : ''}
+        ${['proposed', 'approved', 'failed'].includes(topic.status) ? `<button type="button" class="text-button danger-text" data-autopilot-action="reject" data-id="${escapeHTML(topic.id)}">Reject</button>` : ''}
+      </div>
+    </article>`).join('') : empty('No topics yet. Click "Find hot topics now".');
+}
+
+async function loadAutopilot() {
+  try {
+    const res = await api('/api/autopilot');
+    renderAutopilot(res.result);
+  } catch (error) {
+    const status = $('#autopilot-status');
+    if (status) status.textContent = `Autopilot unavailable: ${error.message}`;
+  }
+}
+
+function readAutopilotForm() {
+  const form = $('#autopilot-form');
+  return {
+    niche: form.niche.value,
+    keywords: form.keywords.value,
+    longPerWeek: form.longPerWeek.value,
+    days: form.days.value,
+    time: form.time.value,
+    maxDailyRuns: form.maxDailyRuns.value,
+    style: form.style.value,
+    length: form.length.value,
+    shortsPerLong: form.shortsPerLong.value,
+    minScore: form.minScore.value,
+    sources: { news: form.src_news.checked, nasa: form.src_nasa.checked, evergreen: form.src_evergreen.checked },
+    requireTopicApproval: form.requireTopicApproval.checked,
+    autoGenerateApproved: form.autoGenerateApproved.checked
+  };
 }
 
 function formatAge(hours) {
@@ -1073,7 +1168,8 @@ function renderShortsStudio(item) {
   return `<section class="shorts-studio">
     <div class="panel-heading shorts-heading">
       <div><p class="eyebrow">SHORTS REPURPOSING STUDIO</p><h3>Turn one production into vertical reach</h3><p>Create local 9:16 excerpts with mobile captions. Drafts inherit the source production's evidence and still require separate approval.</p></div>
-      <button type="button" class="button secondary small" data-propose-shorts="${escapeHTML(item.id)}">${clips.length ? 'Refresh drafts' : 'Create 3 Short drafts'}</button>
+      <div class="button-row"><button type="button" class="button small" data-auto-shorts="${escapeHTML(item.id)}">⚡ Make Shorts (auto cliffhangers)</button>
+      <button type="button" class="button secondary small" data-propose-shorts="${escapeHTML(item.id)}">${clips.length ? 'Refresh scene drafts' : 'Create 3 scene drafts'}</button></div>
     </div>
     <div class="shorts-evidence ${parentApproved ? 'ready' : ''}">
       <span>${parentApproved ? '✓ Source production approved' : 'Source approval required before scheduling'}</span>
@@ -1131,6 +1227,8 @@ async function openContent(productionId) {
         <div class="content-layout">
           <div>
             <div class="preview">${item.assetUrls.video ? `<video controls preload="metadata" poster="${item.assetUrls.thumbnail || ''}"><source src="${item.assetUrls.video}" type="video/mp4"></video>` : item.assetUrls.thumbnail ? `<img src="${item.assetUrls.thumbnail}" alt="Generated thumbnail">` : '<div class="preview-placeholder">No playable preview was produced.</div>'}</div>
+            ${(item.assetUrls.thumbnailVariants || []).length > 1 ? `<div class="experiment-thumbnails" aria-label="Thumbnail options">${item.assetUrls.thumbnailVariants.map((variant, index) => `<button type="button" class="experiment-thumb ${variant.selected ? 'selected' : ''}" data-thumbnail-variant="${index}" data-content-id="${escapeHTML(item.id)}" title="Use this thumbnail"><img src="${escapeHTML(variant.url)}" alt="Thumbnail option ${index + 1}"><span>${variant.selected ? '✓ ' : ''}${escapeHTML(variant.text || `Option ${index + 1}`)}</span></button>`).join('')}</div>` : ''}
+                        ${item.assetUrls.video && item.schedule?.status !== 'published' ? `<div class="button-row"><button type="button" class="button secondary small" data-refresh-thumbnail="${escapeHTML(item.id)}" title="Rebuild thumbnails from photos and frames of this video">📸 New photo thumbnails</button></div>` : ''}
             <div class="quality-grid">${(item.qualityChecks || []).map(check => `<div class="quality-check ${check.passed ? 'pass' : 'fail'}">${check.passed ? '✓' : '×'} ${escapeHTML(check.message)}</div>`).join('') || '<div class="quality-check">No quality results recorded.</div>'}</div>
             ${item.review_notes ? `<p class="callout">${escapeHTML(item.review_notes)}</p>` : ''}
           </div>
@@ -1162,7 +1260,7 @@ async function openContent(productionId) {
             <label class="toggle"><input name="rightsConfirmed" type="checkbox" ${data.rightsConfirmed ? 'checked' : ''}><span></span> Media rights confirmed</label>
           </div>
           ${item.schedule && !['published', 'uploading', 'uploaded', 'reconciliation_required'].includes(item.schedule.status) ? `<div class="form-actions"><button type="button" class="button secondary" data-reschedule-content="${escapeHTML(item.id)}">Reschedule</button><button type="button" class="button primary" data-publish-now-content="${escapeHTML(item.id)}">Publish now</button><button type="button" class="button danger" data-delete-schedule="${escapeHTML(item.id)}">Delete schedule</button></div>` : ''}
-          ${canReview ? `<div class="form-actions"><button type="button" class="button primary" data-approve-content="${escapeHTML(item.id)}">Approve & schedule</button><button type="button" class="button secondary" data-save-content="${escapeHTML(item.id)}">Save draft</button><button type="button" class="button danger" data-reject-content="${escapeHTML(item.id)}">Reject</button><button type="button" class="button ghost" data-retry-content="${escapeHTML(item.id)}">Regenerate</button></div>` : `<a class="button secondary" href="${escapeHTML(item.schedule?.youtube_url || '#')}" target="_blank" rel="noopener">Open on YouTube</a>`}
+          ${canReview ? `<div class="form-actions"><button type="button" class="button primary" data-approve-content="${escapeHTML(item.id)}">Approve & schedule</button><button type="button" class="button secondary" data-save-content="${escapeHTML(item.id)}">Save draft</button><button type="button" class="button danger" data-reject-content="${escapeHTML(item.id)}">Reject</button><button type="button" class="button ghost" data-retry-content="${escapeHTML(item.id)}">Regenerate</button><button type="button" class="button danger" data-delete-content="${escapeHTML(item.id)}">Delete</button></div>` : `<a class="button secondary" href="${escapeHTML(item.schedule?.youtube_url || '#')}" target="_blank" rel="noopener">Open on YouTube</a>`}
       </form>`;
     $('#content-review-form').dataset.productionId = item.id;
     $('#content-dialog').showModal();
@@ -1330,6 +1428,18 @@ async function mutate(url, method, body, successMessage) {
 document.addEventListener('click', async event => {
   const nav = event.target.closest('[data-view]');
   if (nav) return switchView(nav.dataset.view);
+  const autopilotAction = event.target.closest('[data-autopilot-action]');
+  if (autopilotAction) {
+    const { autopilotAction: action, id } = autopilotAction.dataset;
+    if (action === 'generate' && !confirm('Start generating this topic now? It uses AI quota and goes to review when done.')) return;
+    autopilotAction.disabled = true;
+    try {
+      await api(`/api/autopilot/topics/${encodeURIComponent(id)}/${action}`, { method: 'POST', body: '{}' });
+      showToast(action === 'generate' ? 'Generation started — watch the Pipeline.' : `Topic ${action}d.`);
+      await loadAutopilot();
+    } catch (error) { showToast(error.message, 'error'); autopilotAction.disabled = false; }
+    return;
+  }
   const newsCreate = event.target.closest('[data-news-create]');
   if (newsCreate) {
     $('#generate-dialog').showModal();
@@ -1462,6 +1572,26 @@ document.addEventListener('click', async event => {
       ui.engagementDetail = null;
       renderEngagement(ui.state?.engagement || {});
     }
+  }
+
+  const autoShorts = event.target.closest('[data-auto-shorts]');
+  if (autoShorts) {
+    const productionId = autoShorts.dataset.autoShorts;
+    const replacing = Boolean(document.querySelector('[data-short-card]'));
+    if (replacing && !confirm('Replace the current Short drafts with new auto cliffhanger cuts?')) return;
+    autoShorts.disabled = true;
+    autoShorts.textContent = 'Rendering Shorts… (1–3 min)';
+    try {
+      await api(`/api/content/${encodeURIComponent(productionId)}/shorts/auto`, {
+        method: 'POST', body: JSON.stringify({ replace: replacing })
+      });
+      await refreshContentDialog(productionId, 'Shorts rendered. Each one teases the payoff and links to the full video once it is live.');
+    } catch (error) {
+      showToast(error.message, 'error');
+      autoShorts.disabled = false;
+      autoShorts.textContent = '⚡ Make Shorts (auto cliffhangers)';
+    }
+    return;
   }
 
   const proposeShorts = event.target.closest('[data-propose-shorts]');
@@ -1710,6 +1840,29 @@ document.addEventListener('click', async event => {
     return;
   }
 
+  const refreshThumbnail = event.target.closest('[data-refresh-thumbnail]');
+  if (refreshThumbnail) {
+    refreshThumbnail.disabled = true;
+    refreshThumbnail.textContent = 'Building photo thumbnails…';
+    try {
+      await mutate(`/api/content/${encodeURIComponent(refreshThumbnail.dataset.refreshThumbnail)}/thumbnail/refresh`, 'POST', {}, 'New photo thumbnails ready — pick one.');
+      await openContent(refreshThumbnail.dataset.refreshThumbnail);
+    } catch (_error) {
+      refreshThumbnail.disabled = false;
+      refreshThumbnail.textContent = '📸 New photo thumbnails';
+    }
+    return;
+  }
+
+  const thumbnailVariant = event.target.closest('[data-thumbnail-variant]');
+  if (thumbnailVariant) {
+    try {
+      await mutate(`/api/content/${encodeURIComponent(thumbnailVariant.dataset.contentId)}/thumbnail/variant`, 'POST', { index: Number(thumbnailVariant.dataset.thumbnailVariant) }, 'Thumbnail selected.');
+      await openContent(thumbnailVariant.dataset.contentId);
+    } catch (_error) { /* toast already shown */ }
+    return;
+  }
+
   const deleteSchedule = event.target.closest('[data-delete-schedule]');
   if (deleteSchedule) {
     if (!confirm('Delete this schedule entry? The generated content and assets will be kept.')) return;
@@ -1733,6 +1886,15 @@ document.addEventListener('click', async event => {
   if (retry && confirm('Generate a fresh version using the same topic?')) {
     await mutate(`/api/content/${encodeURIComponent(retry.dataset.retryContent)}/retry`, 'POST', {}, 'Regeneration started.').catch(() => {});
     $('#content-dialog').close();
+  }
+
+  const deleteContent = event.target.closest('[data-delete-content]');
+  if (deleteContent && confirm('Delete this content and all of its local files (video, audio, images, captions, Shorts)? This cannot be undone.')) {
+    try {
+      const result = await mutate(`/api/content/${encodeURIComponent(deleteContent.dataset.deleteContent)}`, 'DELETE', undefined, 'Content deleted.');
+      if (result?.freedMB !== undefined) showToast(`Deleted ${result.deletedFiles} files (${result.freedMB} MB freed).`);
+      $('#content-dialog').close();
+    } catch (_error) { /* toast already shown */ }
   }
 });
 
@@ -1761,7 +1923,40 @@ document.addEventListener('change', event => {
   }
 });
 
-$('#generate-button').addEventListener('click', () => $('#generate-dialog').showModal());
+const VIDEO_DEFAULTS_KEY = 'yaa.videoDefaults';
+const VIDEO_DEFAULT_FIELDS = ['style', 'length', 'captionStyle', 'motionEffect', 'recipeId'];
+
+function savedVideoDefaults() {
+  let local = {};
+  try { local = JSON.parse(localStorage.getItem(VIDEO_DEFAULTS_KEY) || '{}') || {}; } catch (_error) { local = {}; }
+  let server = {};
+  try { server = JSON.parse(ui.state?.settings?.video_defaults || '{}') || {}; } catch (_error) { server = {}; }
+  return { ...local, ...server };
+}
+
+function applyVideoDefaults() {
+  const form = $('#generate-form');
+  if (!form) return;
+  const defaults = savedVideoDefaults();
+  for (const field of VIDEO_DEFAULT_FIELDS) {
+    if (defaults[field] && form.elements[field]) form.elements[field].value = defaults[field];
+  }
+}
+
+async function persistVideoDefaults(values) {
+  const defaults = {};
+  for (const field of VIDEO_DEFAULT_FIELDS) if (values[field]) defaults[field] = values[field];
+  try { localStorage.setItem(VIDEO_DEFAULTS_KEY, JSON.stringify(defaults)); } catch (_error) { /* private mode */ }
+  try {
+    await api('/api/settings', { method: 'PUT', body: JSON.stringify({ video_defaults: defaults }) });
+    if (ui.state?.settings) ui.state.settings.video_defaults = JSON.stringify(defaults);
+  } catch (_error) { /* localStorage copy still restores the form */ }
+}
+
+$('#generate-button').addEventListener('click', () => {
+  applyVideoDefaults();
+  $('#generate-dialog').showModal();
+});
 $('#add-idea-button').addEventListener('click', () => $('#idea-dialog').showModal());
 $('#refresh-button').addEventListener('click', () => refreshDashboard());
 $('#channel-snapshot-refresh').addEventListener('click', () => loadChannelSnapshot(true));
@@ -1856,8 +2051,10 @@ $('#generate-form').addEventListener('submit', async event => {
   };
   try {
     await mutate('/generate', 'POST', payload, 'Generation job started.');
+    await persistVideoDefaults(values);
     $('#generate-dialog').close();
     event.currentTarget.reset();
+    applyVideoDefaults();
     ui.ingestedContext = null;
     $('#ingest-preview')?.classList.add('hidden');
   } catch (_error) { /* toast already shown */ }
@@ -2073,6 +2270,77 @@ function renderLocalizationPanel(item) {
 
 $('#radar-filter')?.addEventListener('change', () => renderRadar(ui.state?.opportunities || []));
 $('#news-refresh-button')?.addEventListener('click', () => loadNews(true));
+$('#cleanup-button')?.addEventListener('click', async () => {
+  const status = $('#cleanup-status');
+  try {
+    const plan = await api('/api/cleanup', { method: 'POST', body: JSON.stringify({ dryRun: true }) });
+    if (!plan.fileCount) {
+      status.textContent = 'Nothing to clean up.';
+      return;
+    }
+    const reasons = {};
+    plan.files.forEach(file => { const label = file.reason.split(' content ')[0]; reasons[label] = (reasons[label] || 0) + 1; });
+    const summary = `${plan.fileCount} files · ${plan.totalMB} MB (${Object.entries(reasons).map(([label, count]) => `${count} ${label}`).join(', ')})`;
+    status.textContent = `Would remove ${summary}.`;
+    if (!confirm(`Delete ${summary}?\n\nApproved, scheduled and published videos are kept.`)) return;
+    const done = await api('/api/cleanup', { method: 'POST', body: JSON.stringify({ dryRun: false }) });
+    status.textContent = `Removed ${done.deleted} files, freed ${done.totalMB} MB.`;
+    showToast(`Cleanup freed ${done.totalMB} MB.`);
+  } catch (error) {
+    showToast(error.message, 'error');
+  }
+});
+$('#autopilot-form')?.addEventListener('input', () => { ui.autopilotDirty = true; });
+$('#autopilot-form')?.addEventListener('submit', async event => {
+  event.preventDefault();
+  try {
+    await api('/api/autopilot', { method: 'PUT', body: JSON.stringify(readAutopilotForm()) });
+    ui.autopilotDirty = false;
+    showToast('Autopilot settings saved.');
+    await loadAutopilot();
+  } catch (error) { showToast(error.message, 'error'); }
+});
+$('#autopilot-enabled')?.addEventListener('change', async event => {
+  const enabled = event.target.checked;
+  if (enabled && !confirm('Turn Autopilot ON? It will find topics and generate approved ones on your schedule. Videos still need your approval before publishing.')) {
+    event.target.checked = false;
+    return;
+  }
+  try {
+    await api('/api/autopilot', { method: 'PUT', body: JSON.stringify({ enabled }) });
+    showToast(enabled ? 'Autopilot is ON.' : 'Autopilot is OFF.');
+    await loadAutopilot();
+  } catch (error) { event.target.checked = !enabled; showToast(error.message, 'error'); }
+});
+$('#autopilot-preset')?.addEventListener('click', async () => {
+  try {
+    ui.autopilotDirty = false;
+    await api('/api/autopilot/preset/space', { method: 'POST', body: '{}' });
+    showToast('Space channel preset applied (3 long videos/week Mon/Wed/Sat 19:00 + 3 Shorts each).');
+    await loadAutopilot();
+  } catch (error) { showToast(error.message, 'error'); }
+});
+$('#autopilot-discover')?.addEventListener('click', async event => {
+  const btn = event.currentTarget;
+  btn.disabled = true; btn.textContent = 'Searching…';
+  try {
+    const res = await api('/api/autopilot/discover', { method: 'POST', body: JSON.stringify({ force: true }) });
+    const r = res.result || {};
+    showToast(`${r.added?.length || 0} new topic(s) added${r.duplicates ? `, ${r.duplicates} duplicates skipped` : ''}${r.errors?.length ? ` (${r.errors.length} source problem(s))` : ''}.`);
+    await loadAutopilot();
+  } catch (error) { showToast(error.message, 'error'); }
+  finally { btn.disabled = false; btn.textContent = 'Find hot topics now'; }
+});
+$('#autopilot-add-form')?.addEventListener('submit', async event => {
+  event.preventDefault();
+  const input = event.currentTarget.topic;
+  if (!input.value.trim()) return;
+  try {
+    await api('/api/autopilot/topics', { method: 'POST', body: JSON.stringify({ topic: input.value.trim() }) });
+    input.value = '';
+    await loadAutopilot();
+  } catch (error) { showToast(error.message, 'error'); }
+});
 
 $('#radar-scan-form')?.addEventListener('submit', async event => {
   event.preventDefault();
@@ -2321,6 +2589,9 @@ $('#idea-form').addEventListener('submit', async event => {
   } catch (_error) { /* toast already shown */ }
 });
 
+$('#profile-form').addEventListener('input', () => { ui.profileDirty = true; });
+$('#profile-form').addEventListener('change', () => { ui.profileDirty = true; });
+
 $('#profile-form').addEventListener('submit', async event => {
   event.preventDefault();
   const values = Object.fromEntries(new FormData(event.currentTarget));
@@ -2334,8 +2605,10 @@ $('#profile-form').addEventListener('submit', async event => {
       video_provider: values.videoProvider,
       video_generation_mode: values.videoGenerationMode,
       video_clip_duration: Number(values.videoClipDuration),
-      video_max_generated_seconds: Number(values.videoMaxGeneratedSeconds)
+      video_max_generated_seconds: Number(values.videoMaxGeneratedSeconds),
+      video_defaults: { ...savedVideoDefaults(), style: values.defaultStyle || undefined }
     }, 'Operator settings saved.');
+    ui.profileDirty = false;
   } catch (_error) { /* toast already shown */ }
 });
 
@@ -2344,6 +2617,6 @@ $('#api-key-button').addEventListener('click', () => {
 });
 
 const initialView = location.hash.slice(1);
-if (['overview', 'operator', 'pipeline', 'radar', 'news', 'calendar', 'analytics', 'engagement', 'readiness', 'settings'].includes(initialView)) switchView(initialView);
+if (['overview', 'operator', 'pipeline', 'radar', 'news', 'autopilot', 'calendar', 'analytics', 'engagement', 'readiness', 'settings'].includes(initialView)) switchView(initialView);
 refreshDashboard();
 setInterval(() => refreshDashboard(true), 8000);

@@ -135,6 +135,7 @@ class PublishingSchedulingAgent {
         throw new Error(`Content not found in queue: ${contentId}`);
       }
       if (scheduleEntry.status === 'published') return scheduleEntry;
+      await this.linkShortToParent(scheduleEntry);
       if (!await this.isNarrationReady(scheduleEntry.metadata?.audio || productionBundle?.assets?.audio)) {
         const error = new Error('Publishing is blocked because narration is missing or the intentional-silence override is incomplete');
         error.status = 409;
@@ -254,8 +255,51 @@ class PublishingSchedulingAgent {
     if (metadata.captions && metadata.captions.path) {
       await this.uploadCaptions(videoId, metadata.captions.path);
     }
+
+    if (metadata.contentType === 'short' && metadata.parentUrl) {
+      await this.postParentLinkComment(videoId, metadata.parentUrl);
+    }
     
     return videoUpload.data;
+  }
+
+  // Shorts go live only after their long-form source is live, so the
+  // "full video" link in the description and comment is real.
+  async linkShortToParent(scheduleEntry) {
+    const metadata = scheduleEntry.metadata || {};
+    if (metadata.contentType !== 'short' || !metadata.sourceProductionId || metadata.sourceProductionId === scheduleEntry.productionId) return;
+    const parent = await this.db.getLatestScheduleEntry?.(metadata.sourceProductionId);
+    const parentUrl = parent?.status === 'published' ? parent.youtubeUrl || (parent.youtubeId ? `https://www.youtube.com/watch?v=${parent.youtubeId}` : '') : '';
+    if (!parentUrl) {
+      const error = new Error('This Short waits until its full video is published, so it can link to it');
+      error.status = 409;
+      error.code = 'PARENT_NOT_LIVE';
+      throw error;
+    }
+    const { linkParentInDescription } = require('../utils/shorts-repurposing-service');
+    metadata.parentUrl = parentUrl;
+    metadata.seo = { ...(metadata.seo || {}), description: linkParentInDescription(metadata.seo?.description || '', parentUrl) };
+    scheduleEntry.metadata = metadata;
+  }
+
+  // YouTube's API cannot pin comments or set a Short's "Related video";
+  // the comment is posted here and pinning is a one-click step in Studio.
+  async postParentLinkComment(videoId, parentUrl) {
+    if (process.env.SHORTS_LINK_COMMENT === 'false') return;
+    try {
+      await this.youtube.commentThreads.insert({
+        part: 'snippet',
+        requestBody: {
+          snippet: {
+            videoId,
+            topLevelComment: { snippet: { textOriginal: `Full video with the answer 👉 ${parentUrl}` } }
+          }
+        }
+      });
+      this.logger.info(`Posted full-video link comment on Short ${videoId}`);
+    } catch (error) {
+      this.logger.warn(`Could not post the full-video comment on Short ${videoId}: ${error.message}`);
+    }
   }
 
   async isNarrationReady(audio = {}) {
@@ -439,7 +483,7 @@ class PublishingSchedulingAgent {
         await this.publishContent(entry.productionId);
         this.logger.info(`Auto-published: ${entry.title}`);
       } catch (error) {
-        if (error.code === 'READINESS_BLOCKED') {
+        if (error.code === 'READINESS_BLOCKED' || error.code === 'PARENT_NOT_LIVE') {
           this.logger.warn(error.message);
           continue;
         }

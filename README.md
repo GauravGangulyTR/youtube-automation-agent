@@ -211,6 +211,7 @@ Details are in the [feature guide](docs/features.md#automation-schedule).
 
 - [Complete setup and usage guide](docs/complete-setup-guide.md): install, configure, record and clone your own voice, and run a "What If" space channel end to end.
 - [Getting a real video on the free stack](docs/complete-setup-guide.md#18-getting-a-real-video-on-the-free-stack-december-2026-update): update steps, free `.env` settings, free thumbnails, checking Chatterbox uses your GPU, and fixes for common errors.
+- [Autopilot, Shorts, captions, thumbnails and cleanup](docs/complete-setup-guide.md#19-autopilot-shorts-captions-thumbnails-and-cleanup-2027-update): recover stuck jobs, set up hands-free topic finding, Shorts that link to the full video, model fallbacks, and freeing disk space.
 - [Windows local setup](docs/windows-local-setup.md): step-by-step for a Windows laptop (no admin rights needed) with Gemini, your own cloned voice, Pexels, and Ollama.
 - [Feature guide](docs/features.md): a walkthrough of every studio and gate.
 - [AI providers](docs/providers.md): text, narration, image, and video providers with keys and limits.

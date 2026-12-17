@@ -25,6 +25,7 @@
         <button class="nav-item" data-view="operator"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M18.7 5.3l-2.1 2.1M7.4 16.6l-2.1 2.1"/></svg> Autonomous operator</button>
         <button class="nav-item" data-view="pipeline"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h10M4 12h16M4 18h7"/><circle cx="17.5" cy="6" r="2"/><circle cx="14.5" cy="18" r="2"/></svg> Pipeline <b id="review-badge" class="badge hidden">0</b></button>
         <button class="nav-item" data-view="radar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><path d="M12 12l6.4-6.4"/></svg> Outlier radar <b id="radar-badge" class="badge hidden">0</b></button>
+        <button class="nav-item" data-view="autopilot"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l2.5 5 5.5.8-4 3.9.9 5.5L12 15.6 7.1 18.2l.9-5.5-4-3.9 5.5-.8z"/></svg> Autopilot</button>
         <button class="nav-item" data-view="news"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5.5h13v13a2 2 0 002 2H6a2 2 0 01-2-2z"/><path d="M17 9.5h3v9a2 2 0 01-4 0"/><path d="M7.5 9h6M7.5 12.5h6M7.5 16h4"/></svg> News &amp; updates</button>
         <button class="nav-item" data-view="calendar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4.5" width="18" height="16.5" rx="2"/><path d="M3 9.5h18M8 2.5v4M16 2.5v4M7.5 13.5h3v3h-3z"/></svg> Calendar & ideas</button>
         <button class="nav-item" data-view="analytics"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 20.5h17"/><path d="M6.5 20V11M11 20V4.5M15.5 20v-7M20 20V8.5"/></svg> Analytics</button>
@@ -148,6 +149,49 @@
         </form>
         <div id="radar-notes" class="callout hidden"></div>
         <div id="radar-list" class="radar-grid"></div>
+      </section>
+
+      <section id="autopilot-view" class="view">
+        <div class="section-intro">
+          <div><h2>Autopilot</h2><p>Finds hot topics for your niche (news feeds, NASA, evergreen "What if" ideas), lets you approve them, then generates approved topics on your weekly schedule. Every finished video still waits for your approval before publishing, and each long video gets 2–3 cliffhanger Shorts.</p></div>
+          <div class="radar-toolbar">
+            <label class="toggle-line"><input id="autopilot-enabled" type="checkbox"> <strong id="autopilot-enabled-label">Autopilot OFF</strong></label>
+          </div>
+        </div>
+        <div id="autopilot-status" class="callout"></div>
+        <article class="panel">
+          <div class="panel-heading"><div><p class="eyebrow">SETUP</p><h2>What, how often, and how careful</h2></div><button id="autopilot-preset" type="button" class="button secondary small">Use Space channel preset</button></div>
+          <form id="autopilot-form" class="settings-form">
+            <div class="form-grid two">
+              <label><span>Channel niche</span><input name="niche" maxlength="200"></label>
+              <label><span>Niche keywords (comma separated)</span><input name="keywords"></label>
+              <label><span>Long videos per week</span><input name="longPerWeek" type="number" min="1" max="14"></label>
+              <label><span>Publish days (e.g. mon,wed,sat)</span><input name="days"></label>
+              <label><span>Generate at (24h, this PC's time)</span><input name="time" placeholder="19:00"></label>
+              <label><span>Max videos per day (free-tier safety)</span><input name="maxDailyRuns" type="number" min="1" max="4"></label>
+              <label><span>Style</span><select name="style"><option value="explainer">Explainer</option><option value="story">Story</option><option value="list">List</option><option value="tutorial">Tutorial</option><option value="review">Review</option></select></label>
+              <label><span>Length</span><select name="length"><option value="short">Short (~1–3 min)</option><option value="medium">Medium (~5–8 min)</option><option value="long">Long (~10+ min)</option></select></label>
+              <label><span>Shorts per long video</span><input name="shortsPerLong" type="number" min="0" max="5"></label>
+              <label><span>Minimum topic score</span><input name="minScore" type="number" min="0" max="100"></label>
+            </div>
+            <div class="form-grid two">
+              <label class="toggle-line"><input type="checkbox" name="src_news"> Topics from news feeds</label>
+              <label class="toggle-line"><input type="checkbox" name="src_nasa"> Topics from NASA (APOD)</label>
+              <label class="toggle-line"><input type="checkbox" name="src_evergreen"> Evergreen "What if" ideas</label>
+              <label class="toggle-line"><input type="checkbox" name="requireTopicApproval"> I approve topics before they are made</label>
+              <label class="toggle-line"><input type="checkbox" name="autoGenerateApproved"> Auto-generate approved topics on schedule</label>
+              <label class="toggle-line"><input type="checkbox" checked disabled> I approve every finished video before it publishes (always on)</label>
+            </div>
+            <p class="meta-line">Upload privacy comes from DEFAULT_PRIVACY_STATUS in .env (default private).</p>
+            <div class="button-row"><button type="submit" class="button primary">Save autopilot settings</button></div>
+          </form>
+        </article>
+        <article class="panel">
+          <div class="panel-heading"><div><p class="eyebrow">TOPICS TO APPROVE</p><h2>Topic queue</h2></div>
+            <div class="button-row"><button id="autopilot-discover" type="button" class="button secondary small">Find hot topics now</button></div></div>
+          <form id="autopilot-add-form" class="inline-form"><input name="topic" placeholder="Add your own topic, e.g. What If the Moon Was Made of Ice?" maxlength="120"><button type="submit" class="button secondary small">Add (approved)</button></form>
+          <div id="autopilot-topics" class="radar-grid"></div>
+        </article>
       </section>
 
       <section id="news-view" class="view">
@@ -295,6 +339,12 @@
 
       <section id="settings-view" class="view">
         <div class="section-intro"><div><h2>Channel setup</h2><p>These guardrails guide every agent in the pipeline.</p></div></div>
+        <div class="panel">
+          <h3>Disk cleanup</h3>
+          <p class="muted">Removes local files for rejected, failed and placeholder videos older than <code>CLEANUP_REJECTED_AFTER_DAYS</code> (default 3), plus unused leftovers. Approved, scheduled and published videos are never touched. Runs automatically once a day.</p>
+          <div class="form-actions"><button id="cleanup-button" type="button" class="button secondary">Clean up now</button></div>
+          <p id="cleanup-status" class="muted"></p>
+        </div>
         <form id="profile-form" class="panel settings-form">
           <div class="form-grid">
             <label><span>Channel name</span><input name="channelName" maxlength="120" required></label>

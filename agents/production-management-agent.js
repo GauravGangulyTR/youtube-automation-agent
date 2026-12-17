@@ -137,6 +137,10 @@ class ProductionManagementAgent {
       // Final assembly
       await this.assembleVideo(productionData);
 
+      // A thumbnail made before rendering may have had no photo; rebuild it
+      // from the video's own imagery now that real footage exists.
+      await this.refreshThumbnailFromVideo(productionData);
+
       // Persist a scene-addressable production manifest for selective review and repair.
       await this.sceneRepair.initializeProduction(productionData, this.aiVideoGenerator.lastVideoResult || {});
 
@@ -261,6 +265,45 @@ class ProductionManagementAgent {
       .slice(0, 400);
   }
 
+  async refreshThumbnailFromVideo(productionData, { force = false } = {}) {
+    const current = productionData.assets?.thumbnail || {};
+    const finalVideo = productionData.assets?.finalVideo;
+    const hasPhoto = ['stock', 'ai'].includes(current.source) || current.generatedWith === 'designer';
+    if ((hasPhoto && !force) || !finalVideo?.path || finalVideo.simulated) return null;
+    try {
+      const result = (finalVideo.provider && typeof finalVideo.provider === 'object' ? finalVideo.provider : null)
+        || this.aiVideoGenerator.lastVideoResult || {};
+      const mediaPaths = [
+        ...(result.scenes || []).map(scene => scene.path),
+        ...(result.stockAssets || []).map(asset => asset.localPath),
+        ...(force ? [] : (this.aiVideoGenerator.lastStockAssets || []).map(asset => asset.localPath)),
+        ...(productionData.assets.video?.visualAssets || []).map(asset => (typeof asset === 'string' ? asset : asset?.path))
+      ].filter(file => typeof file === 'string' && file);
+      const profile = await Promise.resolve(this.db.getChannelProfile?.()).catch(() => ({})) || {};
+      const thumbnail = await this.aiVideoGenerator.generateThumbnail(productionData.script || {}, 'ethereal', {
+        context: this.buildVisualContext(productionData.script || {}, profile),
+        backgroundImages: mediaPaths.filter(file => /\.(jpe?g|png|webp)$/i.test(file)),
+        videoPaths: mediaPaths.filter(file => /\.(mp4|mov|webm|mkv|m4v)$/i.test(file)),
+        videoPath: finalVideo.path
+      });
+      if (thumbnail?.simulated || !['stock', 'ai'].includes(thumbnail?.source)) return null;
+      productionData.assets.thumbnail = {
+        ...current,
+        path: thumbnail.path,
+        dimensions: thumbnail.dimensions,
+        fileSize: thumbnail.fileSize,
+        generatedWith: 'AI',
+        source: thumbnail.source,
+        ...(thumbnail.variants ? { variants: thumbnail.variants, selectedVariant: 0, text: thumbnail.text } : {})
+      };
+      this.logger.info('Thumbnail rebuilt with a photo from the finished video.');
+      return productionData.assets.thumbnail;
+    } catch (error) {
+      this.logger.warn(`Could not rebuild the thumbnail from the video: ${error.message}`);
+      return null;
+    }
+  }
+
   async processThumbnail(thumbnail, script) {
     try {
       // Try to generate AI thumbnail first
@@ -278,7 +321,9 @@ class ProductionManagementAgent {
           originalPath: thumbnail.path,
           dimensions: aiThumbnail.dimensions,
           fileSize: aiThumbnail.fileSize,
-          generatedWith: 'AI'
+          generatedWith: 'AI',
+          source: aiThumbnail.source || null,
+          ...(aiThumbnail.variants ? { variants: aiThumbnail.variants, selectedVariant: 0, text: aiThumbnail.text } : {})
         };
       }
     } catch (error) {

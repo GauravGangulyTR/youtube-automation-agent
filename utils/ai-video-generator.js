@@ -82,6 +82,63 @@ function buildTextOverlaySvg({ width, height, heading = '', body = '', align = '
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><defs>${scrim}</defs><rect width="100%" height="100%" fill="url(#s)"/>${texts.join('')}</svg>`;
 }
 
+const THUMB_STOPWORDS = new Set('a an the of to in on for and or but is are was were be you your we our it its this that what if how why when who which with from at by into than then just really ever'.split(' '));
+
+// Short, punchy thumbnail text when the script did not supply one: the most
+// concrete 2-3 words of the title, upper-cased, keeping a question mark.
+function deriveThumbnailText(title = '') {
+  const clean = String(title).replace(/[“”"']/g, '').trim();
+  const words = clean.replace(/[^\p{L}\p{N}\s-]/gu, ' ').split(/\s+/).filter(Boolean);
+  const strong = words.filter(word => !THUMB_STOPWORDS.has(word.toLowerCase()));
+  const picked = (strong.length ? strong : words).slice(-3).join(' ');
+  return `${picked.toUpperCase()}${/\?\s*$/.test(clean) ? '?' : ''}`.trim() || 'WAIT… WHAT?';
+}
+
+const THUMBNAIL_STYLES = ['impact', 'arrow', 'banner'];
+
+// Curiosity-style overlay: huge 2-4 word text with a dark scrim plus a red/yellow
+// accent (circle + arrow, or a red banner) pointing at the subject on the right.
+function buildCuriosityOverlaySvg({ width = 1280, height = 720, text = '', style = 'impact' }) {
+  const upper = String(text).toUpperCase().trim();
+  const lines = wrapWords(upper, upper.length <= 12 ? 12 : 11, 2);
+  const longest = Math.max(...lines.map(line => line.length), 1);
+  const size = Math.round(Math.min(height * (lines.length > 1 ? 0.24 : 0.3), (width * 0.6) / (longest * 0.5)));
+  const stroke = Math.max(4, Math.round(size / 10));
+  const x = Math.round(width * 0.045);
+  let y = Math.round(height / 2 - ((lines.length - 1) * size * 1.02) / 2 + size * 0.35);
+  const parts = [];
+  if (style === 'banner') {
+    const bannerH = Math.round(lines.length * size * 1.08 + size * 0.35);
+    const bannerY = Math.round(height / 2 - bannerH / 2);
+    const bannerW = Math.round(Math.min(width * 0.62, longest * size * 0.6 + x * 2));
+    parts.push(`<rect x="0" y="${bannerY}" width="${bannerW}" height="${bannerH}" fill="#E50914" transform="skewX(-6)"/>`);
+  }
+  lines.forEach((line, index) => {
+    const fill = style === 'banner' ? '#FFFFFF' : (index === lines.length - 1 ? '#FFD600' : '#FFFFFF');
+    parts.push(`<text x="${x}" y="${y}" font-family="${OVERLAY_FONT}" font-weight="900" font-size="${size}" fill="${fill}" stroke="#000000" stroke-width="${stroke}" paint-order="stroke">${escapeXml(line)}</text>`);
+    y += Math.round(size * 1.02);
+  });
+  if (style === 'arrow') {
+    const cx = Math.round(width * 0.78);
+    const cy = Math.round(height * 0.5);
+    const r = Math.round(height * 0.22);
+    parts.push(`<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="#FF1E1E" stroke-width="${Math.round(height * 0.018)}"/>`);
+    const sx = Math.round(width * 0.58);
+    const sy = Math.round(height * 0.82);
+    const ex = cx - Math.round(r * 0.85);
+    const ey = cy + Math.round(r * 0.55);
+    parts.push(`<line x1="${sx}" y1="${sy}" x2="${ex}" y2="${ey}" stroke="#FF1E1E" stroke-width="${Math.round(height * 0.03)}" stroke-linecap="round"/>`);
+    const angle = Math.atan2(ey - sy, ex - sx);
+    const head = height * 0.07;
+    const p1 = `${ex},${ey}`;
+    const p2 = `${Math.round(ex - head * Math.cos(angle - 0.5))},${Math.round(ey - head * Math.sin(angle - 0.5))}`;
+    const p3 = `${Math.round(ex - head * Math.cos(angle + 0.5))},${Math.round(ey - head * Math.sin(angle + 0.5))}`;
+    parts.push(`<polygon points="${p1} ${p2} ${p3}" fill="#FF1E1E"/>`);
+  }
+  const scrim = '<linearGradient id="s" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#000" stop-opacity="0.8"/><stop offset="0.55" stop-color="#000" stop-opacity="0.25"/><stop offset="1" stop-color="#000" stop-opacity="0"/></linearGradient>';
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><defs>${scrim}</defs><rect width="100%" height="100%" fill="url(#s)"/>${parts.join('')}</svg>`;
+}
+
 function isNoQuotaError(error) {
   const raw = `${error?.status || ''} ${error?.code || ''} ${error?.message || error || ''}`;
   return /limit:\s*0\b/i.test(raw)
@@ -1734,25 +1791,147 @@ class AIVideoGenerator {
       }
     }
 
-    // Free path: best stock photo (NASA/Pexels/Pixabay) + bold title text.
+    // Free path: best stock photos (NASA/Pexels/Pixabay) + curiosity text, in
+    // 2-3 variants the reviewer can pick from. Variant 1 is the default.
     try {
-      let background = options.backgroundImage || null;
-      if (!background) {
-        const stock = await this.tryStockPhotos(title, 1, options.context || '').catch(() => null);
-        background = stock?.[0] || null;
+      const backgrounds = await this.collectThumbnailBackgrounds(script, options);
+      const texts = [options.text, ...(script?.thumbnailTexts || []), script?.thumbnailText]
+        .map(text => String(text || '').trim()).filter(Boolean);
+      if (!texts.length) texts.push(deriveThumbnailText(title));
+      const count = Math.max(1, Math.min(3, Number(process.env.THUMBNAIL_VARIANTS || 3) || 3));
+      const stamp = Date.now();
+      const variants = [];
+      for (let index = 0; index < count; index++) {
+        const style = THUMBNAIL_STYLES[index % THUMBNAIL_STYLES.length];
+        const text = texts[index % texts.length];
+        const background = backgrounds.length ? backgrounds[index % backgrounds.length] : null;
+        const variantPath = path.join(thumbnailDir, `thumbnail_${stamp}_v${index + 1}.jpg`);
+        try {
+          await this.composeCuriosityThumbnail(background, text, variantPath, style);
+          variants.push({ path: variantPath, style, text, background: background ? path.basename(background) : null });
+        } catch (error) {
+          this.logger.warn(`Thumbnail variant ${index + 1} failed: ${error.message}`);
+        }
       }
-      const thumbnailPath = path.join(thumbnailDir, `thumbnail_${Date.now()}.jpg`);
-      await this.composeTitleThumbnail(background, options.text || title, thumbnailPath);
+      if (!variants.length) {
+        const fallbackPath = path.join(thumbnailDir, `thumbnail_${stamp}.jpg`);
+        await this.composeTitleThumbnail(backgrounds[0] || null, options.text || title, fallbackPath);
+        variants.push({ path: fallbackPath, style: 'title', text: options.text || title });
+      }
       return {
-        path: thumbnailPath,
+        path: variants[0].path,
         dimensions: { width: 1280, height: 720 },
-        fileSize: await this.getFileSize(thumbnailPath),
-        source: background ? 'stock' : 'text'
+        fileSize: await this.getFileSize(variants[0].path),
+        source: backgrounds.length ? 'stock' : 'text',
+        text: variants[0].text,
+        variants,
+        selectedVariant: 0
       };
     } catch (error) {
       this.logger.error('Thumbnail generation failed:', error);
       return await this.simulateThumbnailGeneration(script, style);
     }
+  }
+
+  // Real photos for a free thumbnail, most striking first: supplied images,
+  // fresh stock/NASA searches (several simpler queries), then frames from the
+  // video's stock clips or the rendered video. A plain gradient is the last resort.
+  async collectThumbnailBackgrounds(script = {}, options = {}) {
+    const want = Math.max(1, Math.min(3, Number(process.env.THUMBNAIL_VARIANTS || 3) || 3));
+    const isImage = file => /\.(jpe?g|png|webp)$/i.test(String(file || ''));
+    const isVideo = file => /\.(mp4|mov|webm|mkv|m4v)$/i.test(String(file || ''));
+    const usable = file => fs.stat(file).then(stat => stat.isFile() && stat.size > 512).catch(() => false);
+    const found = [];
+    const add = async file => {
+      if (file && isImage(file) && !found.includes(file) && await usable(file)) found.push(file);
+    };
+
+    for (const file of [options.backgroundImage, ...(options.backgroundImages || [])]) await add(file);
+
+    if (found.length < want) {
+      const title = script?.title || '';
+      const context = options.context || '';
+      const hint = String(process.env.STOCK_QUERY_HINT || '').trim()
+        || (/\b(space|nasa|planet|galaxy|star|universe|black hole|mars|moon|cosmic|astronom)/i.test(`${title} ${context}`) ? 'galaxy nebula stars' : '');
+      const queries = [...new Set([title, script?.thumbnailText, hint].map(query => String(query || '').trim()).filter(Boolean))];
+      for (const query of queries) {
+        if (found.length >= want) break;
+        const stock = await this.tryStockPhotos(query, want - found.length, context).catch(() => null);
+        for (const file of stock || []) await add(file);
+      }
+    }
+
+    const frameDir = path.join(__dirname, '..', 'data', 'thumbnails');
+    const grabFrame = async (videoPath, fraction, label) => {
+      if (!isVideo(videoPath) || !(await usable(videoPath))) return;
+      try {
+        const duration = await getMediaDuration(videoPath).catch(() => 0);
+        const at = duration > 1 ? Math.max(0.5, duration * fraction) : 1;
+        await fs.mkdir(frameDir, { recursive: true });
+        const framePath = path.join(frameDir, `frame_${Date.now()}_${label}.jpg`);
+        await runFFmpeg(['-y', '-ss', at.toFixed(2), '-i', videoPath, '-frames:v', '1', '-q:v', '2', framePath]);
+        await add(framePath);
+      } catch (error) {
+        this.logger.warn(`Could not grab a thumbnail frame from ${path.basename(videoPath)}: ${error.message}`);
+      }
+    };
+    if (found.length < want) {
+      const clips = [...new Set((options.videoPaths || []).filter(isVideo))].slice(0, want * 2);
+      for (const [index, clip] of clips.entries()) {
+        if (found.length >= want) break;
+        await grabFrame(clip, 0.4, `clip${index}`);
+      }
+    }
+    if (found.length < want && options.videoPath) {
+      for (const fraction of [0.3, 0.55, 0.8]) {
+        if (found.length >= want) break;
+        await grabFrame(options.videoPath, fraction, `video${Math.round(fraction * 100)}`);
+      }
+    }
+
+    return this.rankThumbnailBackgrounds(found);
+  }
+
+  // Thumbnails need a striking image: favour colourful, high-contrast photos.
+  async rankThumbnailBackgrounds(files = []) {
+    const scored = await Promise.all(files.map(async (file, order) => {
+      try {
+        const { channels } = await sharp(file, { failOn: 'none' }).resize(160, 90, { fit: 'cover' }).stats();
+        const contrast = channels.slice(0, 3).reduce((sum, channel) => sum + channel.stdev, 0) / 3;
+        const means = channels.slice(0, 3).map(channel => channel.mean);
+        const colourfulness = Math.max(...means) - Math.min(...means);
+        const brightness = means.reduce((sum, mean) => sum + mean, 0) / 3;
+        const darkPenalty = brightness < 25 ? 40 : 0;
+        return { file, order, score: contrast + colourfulness * 0.6 - darkPenalty };
+      } catch (_error) {
+        return { file, order, score: -1 };
+      }
+    }));
+    return scored.filter(item => item.score >= 0)
+      .sort((a, b) => b.score - a.score || a.order - b.order)
+      .map(item => item.file);
+  }
+
+  async composeCuriosityThumbnail(background, text, outputPath, style = 'impact', width = 1280, height = 720) {
+    let base = null;
+    if (background) {
+      try {
+        // Punchier than the raw photo: crop on the most "interesting" area and lift saturation/contrast.
+        base = await sharp(background, { failOn: 'none' }).rotate()
+          .resize(width, height, { fit: 'cover', position: 'attention' })
+          .modulate({ saturation: 1.3, brightness: 1.05 })
+          .linear(1.15, -12)
+          .toBuffer();
+      } catch (_error) { base = null; }
+    }
+    if (!base) {
+      base = await sharp(Buffer.from(
+        `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><defs><radialGradient id="g" cx="0.75" cy="0.45" r="0.8"><stop offset="0" stop-color="#f97316"/><stop offset="0.35" stop-color="#7c2d12"/><stop offset="1" stop-color="#020617"/></radialGradient></defs><rect width="100%" height="100%" fill="url(#g)"/></svg>`
+      )).png().toBuffer();
+    }
+    const overlay = buildCuriosityOverlaySvg({ width, height, text, style });
+    await sharp(base).composite([{ input: Buffer.from(overlay) }]).jpeg({ quality: 90 }).toFile(outputPath);
+    return outputPath;
   }
 
   async composeTitleThumbnail(background, title, outputPath, width = 1280, height = 720) {
@@ -1851,4 +2030,4 @@ class AIVideoGenerator {
   }
 }
 
-module.exports = { AIVideoGenerator, describeImageProviderError, isNoQuotaError, geminiImageQuota, buildTextOverlaySvg, wrapWords };
+module.exports = { AIVideoGenerator, describeImageProviderError, isNoQuotaError, geminiImageQuota, buildTextOverlaySvg, buildCuriosityOverlaySvg, deriveThumbnailText, wrapWords };

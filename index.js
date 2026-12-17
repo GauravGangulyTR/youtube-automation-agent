@@ -20,9 +20,46 @@ const { ActivationMetrics } = require('./utils/activation-metrics');
 const { AnonymousTelemetry } = require('./utils/anonymous-telemetry');
 const { ProductionReadinessService } = require('./utils/production-readiness-service');
 const { GenerationRecoveryService, GENERATION_STAGES } = require('./utils/generation-recovery-service');
+const AUTOMATED_SOURCES = new Set(['scheduler', 'autonomous_operator', 'autopilot']);
+
+const VIDEO_DEFAULT_CHOICES = {
+  style: ['explainer', 'tutorial', 'list', 'review', 'story'],
+  length: ['short', 'medium', 'long'],
+  captionStyle: ['kinetic-pop', 'karaoke-bold', 'clean-bottom', 'classic-srt'],
+  motionEffect: ['kenburns', 'static']
+};
+
+// Validates the persisted Create-video form defaults (style, length, captions,
+// motion, recipe) so a page reload restores the user's last choices.
+function sanitizeVideoDefaults(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('video_defaults must be an object');
+  const output = {};
+  for (const [key, allowed] of Object.entries(VIDEO_DEFAULT_CHOICES)) {
+    if (input[key] === undefined || input[key] === null || input[key] === '') continue;
+    if (!allowed.includes(String(input[key]))) throw new Error(`Unsupported ${key} default`);
+    output[key] = String(input[key]);
+  }
+  if (input.recipeId) {
+    const recipeId = String(input.recipeId);
+    if (!/^[a-z0-9_-]{1,64}$/i.test(recipeId)) throw new Error('Unsupported recipeId default');
+    output.recipeId = recipeId;
+  }
+  return output;
+}
+
+function parseVideoDefaults(raw) {
+  try {
+    return raw ? sanitizeVideoDefaults(JSON.parse(raw)) : {};
+  } catch (_error) {
+    return {};
+  }
+}
 const { ProvenanceService } = require('./utils/provenance-service');
 const { SceneRepairService } = require('./utils/scene-repair-service');
 const { ShortsRepurposingService } = require('./utils/shorts-repurposing-service');
+const { AutopilotService } = require('./utils/autopilot-service');
+const { CleanupService, enabledFlag: cleanupEnabledFlag } = require('./utils/cleanup-service');
+const { nasaLinksEnabled, nasaReferencesFor, enrichResearchSources, appendSourcesSection } = require('./utils/source-references');
 const { AudienceEngagementService } = require('./utils/audience-engagement-service');
 const { GrowthExperimentService } = require('./utils/growth-experiment-service');
 const { AITextService } = require('./utils/ai-text-service');
@@ -170,6 +207,33 @@ class YouTubeAutomationAgent {
         { logger: this.logger }
       );
       this.shorts = new ShortsRepurposingService(this.db, this.agents.publishing, { logger: this.logger });
+      this.autopilot = new AutopilotService({
+        db: this.db,
+        newsFeeds: this.newsFeeds,
+        getAI: () => {
+          if (!this.autopilotAI) this.autopilotAI = new AITextService(this.credentials?.credentials || {});
+          return this.autopilotAI.isAvailable() ? this.autopilotAI : null;
+        },
+        startJob: input => this.startGenerationJob(input),
+        getJob: id => this.db.getGenerationJob(id),
+        logger: this.logger
+      });
+      if (!this.demoMode) {
+        const tickMs = Math.max(60000, Number(process.env.AUTOPILOT_TICK_MS || 600000));
+        this.autopilotTimer = setInterval(() => {
+          this.autopilot.tick().catch(error => this.logger.warn(`Autopilot tick failed: ${error.message}`));
+        }, tickMs);
+        this.autopilotTimer.unref?.();
+      }
+      this.cleanup = new CleanupService(this.db, { logger: this.logger });
+      if (!this.demoMode && cleanupEnabledFlag(process.env.CLEANUP_ENABLED, true)) {
+        const runCleanup = () => this.cleanup.run({ dryRun: false })
+          .catch(error => this.logger.warn(`Automatic cleanup failed: ${error.message}`));
+        this.cleanupStartTimer = setTimeout(runCleanup, 5 * 60 * 1000);
+        this.cleanupStartTimer.unref?.();
+        this.cleanupTimer = setInterval(runCleanup, 24 * 3600 * 1000);
+        this.cleanupTimer.unref?.();
+      }
       this.engagement = new AudienceEngagementService(
         this.db,
         this.credentials,
@@ -516,7 +580,10 @@ class YouTubeAutomationAgent {
           return res.status(validation.status).json({ success: false, error: validation.error });
         }
 
-        const { topic, style, length } = validation.value;
+        const { topic } = validation.value;
+        const savedDefaults = parseVideoDefaults(await this.db.getSetting('video_defaults'));
+        const style = validation.value.style || savedDefaults.style || null;
+        const length = req.body?.length ? validation.value.length : (savedDefaults.length || validation.value.length);
         const result = await this.startGenerationJob({ topic, style, length, source: 'manual' });
         res.status(202).json({ success: true, result });
       } catch (error) {
@@ -770,6 +837,16 @@ class YouTubeAutomationAgent {
       }
     });
 
+    this.app.post('/api/content/:productionId/shorts/auto', protect, async (req, res) => {
+      try {
+        if (!this.shorts) return res.status(503).json({ error: 'Shorts repurposing requires completed setup' });
+        const result = await this.shorts.autoCreate(req.params.productionId, { ...(req.body || {}), replace: req.body?.replace === true });
+        return res.json({ success: true, result });
+      } catch (error) {
+        return res.status(error.status || 400).json({ success: false, error: error.message, code: error.code });
+      }
+    });
+
     this.app.post('/api/content/:productionId/shorts/propose', protect, async (req, res) => {
       try {
         if (!this.shorts) return res.status(503).json({ error: 'Shorts repurposing requires completed setup' });
@@ -942,6 +1019,70 @@ class YouTubeAutomationAgent {
       return res.json({ success: true });
     });
 
+    this.app.post('/api/content/:productionId/thumbnail/variant', protect, async (req, res) => {
+      const bundle = await this.db.getProductionBundle(req.params.productionId);
+      if (!bundle) return res.status(404).json({ error: 'Content not found' });
+      if (bundle.schedule?.status === 'published') return res.status(409).json({ error: 'Content is already published' });
+      const index = Number(req.body?.index);
+      const variant = bundle.assets?.thumbnail?.variants?.[index];
+      if (!Number.isInteger(index) || !variant?.path) return res.status(400).json({ error: 'Unknown thumbnail variant' });
+      const assets = { ...bundle.assets, thumbnail: { ...bundle.assets.thumbnail, path: variant.path, selectedVariant: index, text: variant.text } };
+      await this.db.updateProductionData({
+        id: bundle.id,
+        status: bundle.status,
+        assets,
+        timeline: bundle.timeline,
+        scheduledPublishTime: bundle.scheduled_publish_time,
+        priority: bundle.priority
+      });
+      return res.json({ success: true, selectedVariant: index });
+    });
+
+    this.app.post('/api/content/:productionId/thumbnail/refresh', protect, async (req, res) => {
+      const bundle = await this.db.getProductionBundle(req.params.productionId);
+      if (!bundle) return res.status(404).json({ error: 'Content not found' });
+      if (bundle.schedule?.status === 'published') return res.status(409).json({ error: 'Content is already published' });
+      if (!bundle.assets?.finalVideo?.path || bundle.assets.finalVideo.simulated) {
+        return res.status(409).json({ error: 'This item has no rendered video yet. Regenerate it first.' });
+      }
+      try {
+        const productionData = { id: bundle.id, script: bundle.script, assets: { ...bundle.assets } };
+        const thumbnail = await this.agents.production.refreshThumbnailFromVideo(productionData, { force: true });
+        if (!thumbnail) return res.status(422).json({ error: 'No usable photo was found in the video or stock sources.' });
+        await this.db.updateProductionData({
+          id: bundle.id,
+          status: bundle.status,
+          assets: productionData.assets,
+          timeline: bundle.timeline,
+          scheduledPublishTime: bundle.scheduled_publish_time,
+          priority: bundle.priority
+        });
+        return res.json({ success: true, variants: (thumbnail.variants || []).length });
+      } catch (error) {
+        return res.status(500).json({ error: error.message });
+      }
+    });
+
+    this.app.delete('/api/content/:productionId', protect, async (req, res) => {
+      if (!this.cleanup) return res.status(503).json({ error: 'Cleanup service is not ready' });
+      try {
+        return res.json({ success: true, ...(await this.cleanup.deleteContent(req.params.productionId)) });
+      } catch (error) {
+        return res.status(error.status || 500).json({ error: error.message });
+      }
+    });
+
+    this.app.post('/api/cleanup', protect, async (req, res) => {
+      if (!this.cleanup) return res.status(503).json({ error: 'Cleanup service is not ready' });
+      try {
+        const dryRun = req.body?.dryRun !== false;
+        const result = await this.cleanup.run({ dryRun });
+        return res.json({ ...result, files: result.files.slice(0, 200) });
+      } catch (error) {
+        return res.status(500).json({ error: error.message });
+      }
+    });
+
     this.app.post('/api/content/:productionId/retry', protect, async (req, res) => {
       const bundle = await this.db.getProductionBundle(req.params.productionId);
       if (!bundle) return res.status(404).json({ error: 'Content not found' });
@@ -965,9 +1106,12 @@ class YouTubeAutomationAgent {
           script: bundle.assets?.script?.originalPath
         };
         const experimentMatch = req.params.kind.match(/^experiment-thumbnail-(\d+)$/);
+        const variantMatch = req.params.kind.match(/^thumbnail-variant-(\d+)$/);
         const experimentPath = experimentMatch
           ? bundle.editorData?.packagingExperiment?.thumbnailVariants?.[Number(experimentMatch[1])]?.path
-          : null;
+          : variantMatch
+            ? bundle.assets?.thumbnail?.variants?.[Number(variantMatch[1])]?.path
+            : null;
         const filePath = allowed[req.params.kind] || experimentPath;
         if (!filePath) return res.status(404).json({ error: 'Asset not found' });
         const resolved = path.resolve(filePath);
@@ -1395,6 +1539,14 @@ class YouTubeAutomationAgent {
         if (!Number.isInteger(value) || value < 0 || value > 600) return res.status(400).json({ error: 'Generated seconds cap must be between 0 and 600' });
         await this.db.setSetting('video_max_generated_seconds', String(value));
       }
+      const videoDefaults = req.body?.video_defaults;
+      if (videoDefaults !== undefined) {
+        try {
+          await this.db.setSetting('video_defaults', JSON.stringify(sanitizeVideoDefaults(videoDefaults)));
+        } catch (error) {
+          return res.status(400).json({ error: error.message });
+        }
+      }
       return res.json({ success: true, result: await this.db.getAllSettings() });
     });
 
@@ -1434,6 +1586,47 @@ class YouTubeAutomationAgent {
       } catch (error) {
         return res.status(error.status || 400).json({ success: false, error: error.message });
       }
+    });
+
+    // ── Autopilot (hot topics → approval queue → scheduled generation) ────
+    const autopilotGuard = res => {
+      if (this.autopilot) return false;
+      res.status(503).json({ success: false, error: 'Autopilot needs completed setup (npm run walkthrough)' });
+      return true;
+    };
+    const autopilotError = (res, error) => res.status(error.status || 400).json({ success: false, error: error.message });
+    this.app.get('/api/autopilot', async (req, res) => {
+      if (autopilotGuard(res)) return;
+      try { return res.json({ success: true, result: await this.autopilot.status() }); } catch (error) { return autopilotError(res, error); }
+    });
+    this.app.put('/api/autopilot', protect, async (req, res) => {
+      if (autopilotGuard(res)) return;
+      try { return res.json({ success: true, result: await this.autopilot.saveConfig(req.body || {}) }); } catch (error) { return autopilotError(res, error); }
+    });
+    this.app.post('/api/autopilot/preset/:name', protect, async (req, res) => {
+      if (autopilotGuard(res)) return;
+      try { return res.json({ success: true, result: await this.autopilot.applyPreset(req.params.name) }); } catch (error) { return autopilotError(res, error); }
+    });
+    this.app.post('/api/autopilot/discover', protect, async (req, res) => {
+      if (autopilotGuard(res)) return;
+      try {
+        const result = await this.autopilot.discover({ force: req.body?.force === true });
+        return res.json({ success: true, result: { added: result.added, duplicates: result.duplicates, errors: result.errors } });
+      } catch (error) { return autopilotError(res, error); }
+    });
+    this.app.post('/api/autopilot/topics', protect, async (req, res) => {
+      if (autopilotGuard(res)) return;
+      try { return res.json({ success: true, result: await this.autopilot.addTopic(req.body || {}) }); } catch (error) { return autopilotError(res, error); }
+    });
+    this.app.post('/api/autopilot/topics/:id/:action', protect, async (req, res) => {
+      if (autopilotGuard(res)) return;
+      try {
+        const { id, action } = req.params;
+        if (action === 'generate') return res.json({ success: true, result: await this.autopilot.generateTopic(id) });
+        const status = { approve: 'approved', reject: 'rejected', reset: 'proposed' }[action];
+        if (!status) return res.status(404).json({ success: false, error: 'Unknown autopilot action' });
+        return res.json({ success: true, result: await this.autopilot.setTopicStatus(id, status) });
+      } catch (error) { return autopilotError(res, error); }
     });
 
     // ── News & updates (public RSS/Atom feeds) ───────────────────────────
@@ -1633,7 +1826,7 @@ class YouTubeAutomationAgent {
       error.status = 503;
       throw error;
     }
-    if (['scheduler', 'autonomous_operator'].includes(input.source)) {
+    if (['scheduler', 'autonomous_operator', 'autopilot'].includes(input.source)) {
       await this.readiness?.assertReady('Automated generation');
     }
     const maxConcurrent = Math.max(1, parseInt(process.env.MAX_CONCURRENT_JOBS || '1', 10));
@@ -1690,7 +1883,7 @@ class YouTubeAutomationAgent {
       error.status = 429;
       throw error;
     }
-    if (['scheduler', 'autonomous_operator'].includes(job.source)) {
+    if (['scheduler', 'autonomous_operator', 'autopilot'].includes(job.source)) {
       await this.readiness?.assertReady('Automated generation recovery');
     }
 
@@ -1755,9 +1948,11 @@ class YouTubeAutomationAgent {
   async runGenerationJob(jobId, input) {
     try {
       await this.db.updateGenerationJob(jobId, { status: 'running', progress: 2, error: null, completedAt: null });
+      const jobRecord = await this.db.getGenerationJob(jobId);
       const result = await this.generateContent(input.topic, input.style, input.length, {
         jobId,
-        strategyContext: input.strategyContext
+        strategyContext: input.strategyContext,
+        source: jobRecord?.source || input.source || 'manual'
       });
       await this.db.updateGenerationJob(jobId, {
         status: 'completed',
@@ -1769,6 +1964,11 @@ class YouTubeAutomationAgent {
         completedAt: new Date().toISOString()
       });
       await this.db.setSetting('last_content_generation', new Date().toISOString());
+      let shortsCount = process.env.SHORTS_PER_VIDEO || 3;
+      if (jobRecord?.source === 'autopilot' && this.autopilot) {
+        shortsCount = (await this.autopilot.getConfig().catch(() => null))?.shortsPerLong ?? shortsCount;
+      }
+      this.autoCreateShorts(result.contentId, { ...input, shortsCount }).catch(() => {});
       return result;
     } catch (error) {
       const cancelled = error.code === 'JOB_CANCELLED';
@@ -1792,6 +1992,27 @@ class YouTubeAutomationAgent {
     }
   }
 
+  // Every finished long-form video spawns 2–3 cliffhanger Shorts that point
+  // back to it (SHORTS_AUTO=false disables; SHORTS_PER_VIDEO sets the count).
+  async autoCreateShorts(productionId, input = {}) {
+    if (!productionId || !this.shorts || /^(0|false|off|no)$/i.test(String(process.env.SHORTS_AUTO || 'true'))) return null;
+    if (/short/i.test(String(input.length || '')) || /short/i.test(String(input.style || ''))) return null;
+    const count = Number(input.shortsCount ?? process.env.SHORTS_PER_VIDEO ?? 3);
+    if (!Number.isFinite(count) || count < 1) return null;
+    try {
+      const bundle = await this.db.getProductionBundle(productionId);
+      const finalVideo = bundle?.assets?.finalVideo;
+      if (!finalVideo?.path || finalVideo.simulated || finalVideo.aspectRatio === '9:16') return null;
+      const clips = await this.shorts.autoCreate(productionId, { count });
+      const ready = clips.filter(clip => clip.status === 'rendered').length;
+      this.logger.info(`Auto Shorts: ${ready}/${clips.length} Short(s) rendered for ${productionId}`);
+      return clips;
+    } catch (error) {
+      this.logger.warn(`Auto Shorts skipped for ${productionId}: ${error.message}`);
+      return null;
+    }
+  }
+
   async updateJobStage(jobId, stage, progress, details = {}) {
     if (!jobId) return;
     const job = await this.db.getGenerationJob(jobId);
@@ -1801,6 +2022,39 @@ class YouTubeAutomationAgent {
       throw error;
     }
     await this.db.updateGenerationJob(jobId, { stage, progress, details });
+  }
+
+  /**
+   * Give the script writer real material: the news story the topic came from
+   * (full article text, not just the headline) plus official NASA pages for
+   * space topics. These also become the description's "Sources" block.
+   */
+  async attachResearchReferences(strategy) {
+    const sources = Array.isArray(strategy.researchSources) ? [...strategy.researchSources] : [];
+    if (!sources.length) {
+      const key = String(strategy.topic || '').toLowerCase();
+      const news = (this.agents.strategy?.newsTopics || []).find(item => String(item.topic || '').toLowerCase() === key);
+      for (const evidence of (news?.evidence || []).slice(0, 2)) {
+        if (evidence?.url) sources.push({ url: evidence.url, title: evidence.title || evidence.url, publisher: evidence.publisher, publishedAt: evidence.publishedAt, sourceType: 'article' });
+      }
+    }
+    if (nasaLinksEnabled()) {
+      const known = new Set(sources.map(source => source.url));
+      const text = [strategy.topic, strategy.angle, strategy.contentPillar, ...(strategy.keywords || [])].filter(Boolean).join(' ');
+      for (const ref of nasaReferencesFor(text, 2)) {
+        if (!known.has(ref.url)) sources.push(ref);
+      }
+    }
+    if (!/^(0|false|off|no)$/i.test(String(process.env.SOURCE_INGEST_ENABLED ?? 'true'))) {
+      strategy.researchSources = await enrichResearchSources(sources, {
+        ingest: url => this.sourceIngest.ingestUrl(url),
+        maxFetch: 2,
+        logger: this.logger
+      });
+    } else {
+      strategy.researchSources = sources;
+    }
+    return strategy;
   }
 
   async generateContent(topic = null, style = null, length = 'medium', options = {}) {
@@ -1832,7 +2086,10 @@ class YouTubeAutomationAgent {
       generated.callToAction = profile.call_to_action || null;
       generated.researchSources = Array.isArray(strategyContext.researchSources)
         ? strategyContext.researchSources
-        : [];
+        : (strategyContext.sourceUrl
+          ? [{ url: strategyContext.sourceUrl, title: strategyContext.sourceTitle || strategyContext.sourceUrl, summary: strategyContext.sourceSummary || '', sourceType: 'article' }]
+          : []);
+      await this.attachResearchReferences(generated);
       return generated;
     });
     this.logger.info(`Strategy generated: ${strategy.topic}`);
@@ -1842,7 +2099,23 @@ class YouTubeAutomationAgent {
       jobId,
       'script',
       25,
-      () => this.agents.scriptWriter.generateScript(strategy)
+      async () => {
+        const generated = await this.agents.scriptWriter.generateScript(strategy);
+        // Unattended runs should not burn a slot on generic template content when
+        // the AI provider is only temporarily down (503 / network). Defer instead;
+        // throwing inside the stage keeps it un-checkpointed so Resume retries AI.
+        if (
+          AUTOMATED_SOURCES.has(options.source) &&
+          generated?.metadata?.generationSource === 'template' &&
+          this.agents.scriptWriter.aiTextService?.isAvailable?.() &&
+          process.env.AUTOMATION_ALLOW_TEMPLATE_CONTENT !== 'true'
+        ) {
+          const error = new Error('AI provider unavailable; automated video deferred instead of publishing template content. Resume this job later.');
+          error.code = 'AI_UNAVAILABLE_DEFERRED';
+          throw error;
+        }
+        return generated;
+      }
     );
     this.logger.info(`Script generated: ${script.title}`);
 
@@ -1860,7 +2133,11 @@ class YouTubeAutomationAgent {
       jobId,
       'seo',
       52,
-      () => this.agents.seoOptimizer.optimize(script, strategy)
+      async () => {
+        const seo = await this.agents.seoOptimizer.optimize(script, strategy);
+        if (seo?.description) seo.description = appendSourcesSection(seo.description, strategy.researchSources || []);
+        return seo;
+      }
     );
     this.logger.info('SEO optimization complete');
 
@@ -2064,6 +2341,12 @@ class YouTubeAutomationAgent {
         experimentThumbnails: (experiment?.thumbnailVariants || []).map((_variant, index) =>
           `/api/content/${bundle.id}/asset/experiment-thumbnail-${index}`
         ),
+        thumbnailVariants: (bundle.assets?.thumbnail?.variants || []).map((variant, index) => ({
+          url: `/api/content/${bundle.id}/asset/thumbnail-variant-${index}`,
+          text: variant.text,
+          style: variant.style,
+          selected: (bundle.assets?.thumbnail?.selectedVariant || 0) === index
+        })),
         captions: bundle.assets?.captions?.path ? `/api/content/${bundle.id}/asset/captions` : null,
         script: bundle.assets?.script?.originalPath ? `/api/content/${bundle.id}/asset/script` : null
       }
@@ -2232,4 +2515,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { YouTubeAutomationAgent };
+module.exports = { YouTubeAutomationAgent, sanitizeVideoDefaults, parseVideoDefaults };

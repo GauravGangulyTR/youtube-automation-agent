@@ -10,6 +10,10 @@ const { normalizeTags, validateYouTubeMetadata } = require('./utils/youtube-meta
 
 // Keep the suite offline: the real news service is never fetched in tests.
 process.env.NEWS_FEEDS_ENABLED = 'false';
+// ...and never falls back to a real local Ollama install.
+if (!process.env.OLLAMA_FALLBACK_MODEL) process.env.OLLAMA_FALLBACK_MODEL = 'off';
+// ...and never fetches article/NASA pages during generation tests.
+if (!process.env.SOURCE_INGEST_ENABLED) process.env.SOURCE_INGEST_ENABLED = 'false';
 
 class SystemTest {
   constructor() {
@@ -38,6 +42,10 @@ class SystemTest {
       { name: 'Scene Repair Studio', test: () => this.testSceneRepairStudio() },
       { name: 'Narration Reliability and Recovery', test: () => this.testNarrationReliability() },
       { name: 'Shorts Repurposing Studio', test: () => this.testShortsRepurposingStudio() },
+      { name: 'Auto Shorts Cliffhangers', test: () => this.testAutoShortsCliffhangers() },
+      { name: 'Autopilot Topic Queue and Sources', test: () => this.testAutopilotAndSources() },
+      { name: 'Media Cleanup and Content Delete', test: () => this.testMediaCleanup() },
+      { name: 'Curiosity Thumbnail Variants', test: () => this.testThumbnailVariants() },
       { name: 'Research and Provenance Desk', test: () => this.testProvenanceDesk() },
       { name: 'DarkzSEO Discoverability Preflight', test: () => this.testDiscoverabilityPreflight() },
       { name: 'Open Issue Regressions', test: () => this.testOpenIssueRegressions() },
@@ -256,6 +264,137 @@ class SystemTest {
     }
 
     this.logger.info('Local activation metrics test completed successfully');
+  }
+
+  async testMediaCleanup() {
+    const fs = require('fs').promises;
+    const os = require('os');
+    const { CleanupService } = require('./utils/cleanup-service');
+    const db = new Database();
+    await db.initialize();
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'cleanup-test-'));
+    const stamp = Date.now();
+    const rejectedId = `cleanup_rejected_${stamp}`;
+    const approvedId = `cleanup_approved_${stamp}`;
+    const old = '2020-01-01 00:00:00';
+    const file = async (rel, size = 2048) => {
+      const full = path.join(root, rel);
+      await fs.mkdir(path.dirname(full), { recursive: true });
+      await fs.writeFile(full, Buffer.alloc(size));
+      return full;
+    };
+    try {
+      const rejectedVideo = await file(`data/videos/${rejectedId}_final.mp4`);
+      await file(`data/audio/${rejectedId}_narration.mp3`);
+      const rejectedThumb = await file('uploads/thumbnails/thumbnail_final_1.png');
+      const approvedVideo = await file(`data/videos/${approvedId}_final.mp4`);
+      const approvedThumb = await file('uploads/thumbnails/thumbnail_final_2.png');
+      const orphan = await file('data/assets/visual_orphan.png');
+      const oldDate = new Date('2020-01-01');
+      await fs.utimes(orphan, oldDate, oldDate);
+
+      for (const [id, video, thumb] of [[rejectedId, rejectedVideo, rejectedThumb], [approvedId, approvedVideo, approvedThumb]]) {
+        await db.saveProductionData({
+          id, status: 'ready',
+          assets: { finalVideo: { path: video, simulated: false }, thumbnail: { path: thumb } },
+          timeline: {}, scheduledPublishTime: null, priority: 1, estimatedDuration: '0:30'
+        });
+        await db.executeQuery('UPDATE productions SET created_at = ? WHERE id = ?', [old, id]);
+      }
+      await db.saveContentReview(rejectedId, { status: 'rejected', editorData: {}, qualityChecks: [], reviewNotes: 'test', reviewedAt: '2020-01-02T00:00:00Z' });
+      await db.saveContentReview(approvedId, { status: 'approved', editorData: {}, qualityChecks: [], reviewNotes: 'test', reviewedAt: '2020-01-02T00:00:00Z' });
+
+      const service = new CleanupService(db, { root, logger: this.logger });
+      const plan = await service.run({ dryRun: true });
+      const planned = new Set(plan.files.map(item => item.path.replace(/\\/g, '/')));
+      for (const rel of [`data/videos/${rejectedId}_final.mp4`, `data/audio/${rejectedId}_narration.mp3`, 'uploads/thumbnails/thumbnail_final_1.png']) {
+        if (!planned.has(rel)) throw new Error(`Cleanup plan missed rejected file ${rel}`);
+      }
+      for (const rel of [`data/videos/${approvedId}_final.mp4`, 'uploads/thumbnails/thumbnail_final_2.png']) {
+        if (planned.has(rel)) throw new Error(`Cleanup would delete protected file ${rel}`);
+      }
+      if (!plan.skippedOrphans && !planned.has('data/assets/visual_orphan.png')) throw new Error('Old orphan file was not planned for cleanup');
+      if (plan.totalBytes < 3 * 2048) throw new Error('Cleanup did not report bytes to free');
+      await fs.access(rejectedVideo);
+
+      let refused = false;
+      await service.deleteContent(approvedId).catch(error => { refused = error.status === 409; });
+      if (!refused) throw new Error('Deleting approved content should be refused');
+
+      const deleted = await service.deleteContent(rejectedId);
+      if (deleted.deletedFiles < 3) throw new Error(`Expected 3 deleted files, got ${deleted.deletedFiles}`);
+      if (await fs.access(rejectedVideo).then(() => true, () => false)) throw new Error('Rejected video still on disk');
+      if (await db.getProductionBundle(rejectedId)) throw new Error('Deleted content still in the database');
+      await fs.access(approvedVideo);
+      await fs.access(approvedThumb);
+    } finally {
+      for (const id of [rejectedId, approvedId]) {
+        await db.executeQuery('DELETE FROM content_reviews WHERE production_id = ?', [id]).catch(() => {});
+        await db.executeQuery('DELETE FROM productions WHERE id = ?', [id]).catch(() => {});
+      }
+      await fs.rm(root, { recursive: true, force: true });
+      await db.close();
+    }
+    this.logger.info('Media cleanup test completed successfully');
+  }
+
+  async testThumbnailVariants() {
+    const fs = require('fs').promises;
+    const os = require('os');
+    const sharp = require('sharp');
+    const { AIVideoGenerator, deriveThumbnailText } = require('./utils/ai-video-generator');
+    const derived = deriveThumbnailText('What If You Rode a Near-Light-Speed Train to the Stars?');
+    if (derived.split(' ').length > 4 || !derived.endsWith('?') || derived !== derived.toUpperCase()) {
+      throw new Error(`Derived thumbnail text is not short curiosity text: ${derived}`);
+    }
+    const saved = process.env.VISUAL_SOURCE;
+    process.env.VISUAL_SOURCE = 'stock';
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'thumb-variants-'));
+    let result = null;
+    try {
+      const photo = path.join(dir, 'nebula.jpg');
+      await sharp({ create: { width: 1600, height: 1000, channels: 3, background: { r: 30, g: 40, b: 120 } } }).jpeg().toFile(photo);
+      const generator = new AIVideoGenerator({});
+      generator.tryStockPhotos = async () => [photo];
+      result = await generator.generateThumbnail({
+        title: 'What If You Rode a Near-Light-Speed Train to the Stars?',
+        thumbnailText: 'TIME STOPS?',
+        thumbnailTexts: ['TIME STOPS?', 'YOU NEVER AGE', '1 YEAR = 70?']
+      });
+      if (result.simulated || result.variants?.length !== 3) throw new Error(`Expected 3 thumbnail variants, got ${result.variants?.length}`);
+      if (result.path !== result.variants[0].path || result.text !== 'TIME STOPS?') throw new Error('Variant 1 should be the default thumbnail');
+      if (new Set(result.variants.map(variant => variant.style)).size !== 3) throw new Error('Variants should use different layouts');
+      for (const variant of result.variants) {
+        const meta = await sharp(variant.path).metadata();
+        if (meta.width !== 1280 || meta.height !== 720) throw new Error(`Variant is ${meta.width}x${meta.height}, expected 1280x720`);
+      }
+
+      // No stock photo at all: the thumbnail must use a real frame from the video, never a plain gradient.
+      const grey = path.join(dir, 'grey.jpg');
+      await sharp({ create: { width: 320, height: 180, channels: 3, background: { r: 128, g: 128, b: 128 } } }).jpeg().toFile(grey);
+      const colourful = path.join(dir, 'colourful.png');
+      await sharp(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="160" height="180" fill="#ff3300"/><rect x="160" width="160" height="180" fill="#0033ff"/></svg>')).png().toFile(colourful);
+      const ranked = await generator.rankThumbnailBackgrounds([grey, colourful]);
+      if (ranked[0] !== colourful) throw new Error('A colourful, high-contrast photo should rank above a flat grey one');
+
+      const video = path.join(dir, 'clip.mp4');
+      const { runFFmpeg } = require('./utils/ffmpeg');
+      await runFFmpeg(['-y', '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=10:duration=3', '-pix_fmt', 'yuv420p', video]);
+      generator.tryStockPhotos = async () => null;
+      const fromVideo = await generator.generateThumbnail({ title: 'What If the Sun Vanished?' }, 'ethereal', { videoPath: video });
+      for (const variant of fromVideo.variants || []) result.variants.push(variant);
+      if (fromVideo.source !== 'stock' || !String(fromVideo.variants?.[0]?.background || '').startsWith('frame_')) {
+        throw new Error(`Thumbnail without stock photos should use a video frame, got source=${fromVideo.source}`);
+      }
+      for (const variant of fromVideo.variants) {
+        if (variant.background) await fs.unlink(path.join(__dirname, 'data', 'thumbnails', variant.background)).catch(() => {});
+      }
+    } finally {
+      if (saved === undefined) delete process.env.VISUAL_SOURCE; else process.env.VISUAL_SOURCE = saved;
+      for (const variant of result?.variants || []) await fs.unlink(variant.path).catch(() => {});
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+    this.logger.info('Curiosity thumbnail variants test completed successfully');
   }
 
   async testAnonymousTelemetryOptIn() {
@@ -1625,6 +1764,178 @@ class SystemTest {
       await fs.rm(directory, { recursive: true, force: true });
     }
     this.logger.info('Shorts Repurposing Studio test completed successfully');
+  }
+
+  async testAutopilotAndSources() {
+    const assert = require('assert');
+    const fs = require('fs').promises;
+    const os = require('os');
+    const { AutopilotService, sanitizeConfig, scoreCandidate, defaultConfig } = require('./utils/autopilot-service');
+    const { nasaReferencesFor, enrichResearchSources, appendSourcesSection, SOURCES_MARKER } = require('./utils/source-references');
+
+    // Source references: NASA pages only for space topics; full text ingested; description gets real links.
+    const refs = nasaReferencesFor('What If You Fell Into a Black Hole?');
+    assert.strictEqual(refs[0].url, 'https://science.nasa.gov/universe/black-holes/');
+    assert.deepStrictEqual(nasaReferencesFor('Best budget laptops for students'), []);
+    const enriched = await enrichResearchSources(
+      [{ url: 'https://example.com/a', title: 'A' }, { url: 'https://example.com/b' }, { url: 'https://example.com/c' }],
+      { ingest: async url => { if (url.endsWith('/b')) throw new Error('blocked'); return { title: 'T', summary: 'Sum', keyPoints: ['k1'], excerpt: 'Full article text '.repeat(10) }; }, maxFetch: 2 }
+    );
+    assert.ok(enriched[0].excerpt.includes('Full article text'), 'article text was not ingested');
+    assert.strictEqual(enriched[1].excerpt, undefined, 'failed ingest should keep source as-is');
+    assert.strictEqual(enriched[2].excerpt, undefined, 'maxFetch was not respected');
+    const described = appendSourcesSection('Great video.', [...refs, { url: 'javascript:alert(1)' }, refs[0]]);
+    assert.ok(described.includes(SOURCES_MARKER) && described.includes('science.nasa.gov/universe/black-holes/'));
+    assert.ok(!described.includes('javascript:'), 'unsafe URL leaked into description');
+    assert.strictEqual(appendSourcesSection(described, refs).split(SOURCES_MARKER).length, 2, 'sources section duplicated');
+
+    // Config: OFF by default, validated, Mon/Wed/Sat 19:00 cadence.
+    const defaults = defaultConfig();
+    assert.strictEqual(defaults.enabled, false);
+    assert.deepStrictEqual(defaults.days, ['mon', 'wed', 'sat']);
+    assert.strictEqual(defaults.longPerWeek, 3);
+    assert.throws(() => sanitizeConfig({ time: '25:00' }));
+    assert.strictEqual(sanitizeConfig({ requireVideoApproval: false }).requireVideoApproval, true);
+    const spaceScore = scoreCandidate({ topic: 'What if a black hole hit Earth?', source: 'news', freshness: 90 }, defaults).total;
+    const offScore = scoreCandidate({ topic: 'Quarterly bank earnings report', source: 'news', freshness: 90 }, defaults).total;
+    assert.ok(spaceScore > offScore + 20, `niche scoring too weak (${spaceScore} vs ${offScore})`);
+
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'yaa-autopilot-'));
+    const db = new Database();
+    db.dbPath = path.join(directory, 'autopilot.db');
+    await db.initialize();
+    try {
+      let now = new Date(2026, 0, 6, 20, 0); // Tuesday 20:00
+      const started = [];
+      const jobs = {};
+      const service = new AutopilotService({
+        db,
+        now: () => now,
+        newsFeeds: { getCandidates: async () => ({ candidates: [
+          { topic: 'NASA telescope spots strange black hole jet', summary: 'A galaxy far away.', url: 'https://example.com/jet', freshness: 90, coverageCount: 2, sources: [] },
+          { topic: 'NASA telescope spots strange black hole jets', url: 'https://example.com/jet2', freshness: 80 },
+          { topic: 'Bank earnings beat expectations', url: 'https://example.com/bank', freshness: 95 }
+        ] }) },
+        fetchImpl: null,
+        startJob: async input => { started.push(input); const id = `job-${started.length}`; jobs[id] = { id, status: 'running' }; return { id }; },
+        getJob: async id => jobs[id]
+      });
+      assert.strictEqual((await service.tick()).skipped, 'disabled', 'tick ran while Autopilot was OFF');
+      assert.strictEqual(started.length, 0);
+
+      const found = await service.discover();
+      const topics = await service.listTopics();
+      assert.ok(topics.some(topic => /black hole jet/i.test(topic.topic)), 'space news topic missing');
+      assert.ok(!topics.some(topic => /bank/i.test(topic.topic)), 'off-niche news was queued');
+      assert.ok(found.duplicates >= 1, 'near-duplicate headline was not deduped');
+      assert.ok(topics.every(topic => topic.status === 'proposed'), 'topics must wait for approval');
+
+      await service.saveConfig({ enabled: true });
+      const reloaded = new AutopilotService({ db, now: () => now, startJob: async () => ({}) });
+      assert.strictEqual((await reloaded.getConfig()).enabled, true, 'master switch did not persist');
+
+      const jet = topics.find(topic => /black hole jet/i.test(topic.topic));
+      await service.setTopicStatus(jet.id, 'approved');
+      assert.strictEqual((await service.tick()).skipped, 'no slot due', 'Tuesday is not a publish day');
+      now = new Date(2026, 0, 7, 18, 0); // Wednesday before 19:00
+      assert.strictEqual((await service.tick()).skipped, 'no slot due');
+      now = new Date(2026, 0, 7, 19, 30);
+      const result = await service.tick();
+      assert.ok(result.started, `approved topic was not started: ${JSON.stringify(result)}`);
+      assert.strictEqual(started[0].source, 'autopilot');
+      assert.strictEqual(started[0].strategyContext.sourceUrl, 'https://example.com/jet', 'news URL not passed for ingest');
+      assert.strictEqual((await service.tick()).skipped, 'no slot due', 'second run on same day exceeded maxDailyRuns');
+      jobs['job-1'] = { id: 'job-1', status: 'completed', productionId: 'prod-x' };
+      await service.refreshJobs();
+      const done = (await service.listTopics()).find(topic => topic.id === jet.id);
+      assert.strictEqual(done.status, 'done');
+      assert.strictEqual(done.productionId, 'prod-x');
+    } finally {
+      await db.close?.();
+      await fs.rm(directory, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  async testAutoShortsCliffhangers() {
+    const assert = require('assert');
+    const fs = require('fs').promises;
+    const os = require('os');
+    const { runFFmpeg, hasAudioStream, getMediaDuration } = require('./utils/ffmpeg');
+    const { ShortsRepurposingService, buildSentenceTimeline, selectCliffhangerWindows, shortTitle } = require('./utils/shorts-repurposing-service');
+    const { PublishingSchedulingAgent } = require('./agents/publishing-scheduling-agent');
+
+    // Window picking: 2–3 non-overlapping 30–55 s cuts that open on curious lines.
+    const sentences = [];
+    for (let i = 0; i < 40; i++) {
+      sentences.push({ text: i % 7 === 0 ? `What if you rode a train at ${i}0% of light speed?` : `Plain statement number ${i} about the journey.`, start: i * 4, duration: 4 });
+    }
+    const windows = selectCliffhangerWindows(sentences, 3);
+    if (windows.length !== 3) throw new Error(`Expected 3 Short windows, got ${windows.length}`);
+    windows.forEach((window, index) => {
+      if (window.duration < 30 || window.duration > 55) throw new Error(`Short window ${index} is ${window.duration}s`);
+      if (index && window.startSeconds < windows[index - 1].startSeconds + windows[index - 1].duration) throw new Error('Short windows overlap');
+    });
+    if (!windows.some(window => /What if/.test(window.hook))) throw new Error('Cliffhanger windows ignored the hook lines');
+    const title = shortTitle('What if the Sun vanished right now?');
+    if (!title.endsWith('(Full video ↑)') || title.length > 100) throw new Error(`Short title is wrong: ${title}`);
+    const timeline = buildSentenceTimeline({ script: { hook: 'Imagine this. It is wild.', mainContent: { sections: [{ content: 'First part here. Second part here.' }] } } }, 20);
+    if (timeline.length !== 4 || Math.abs(timeline[3].start + timeline[3].duration - 20) > 0.01) throw new Error('Script timeline did not span the video');
+
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'yaa-autoshorts-'));
+    const db = new Database();
+    db.dbPath = path.join(directory, 'autoshorts.db');
+    await db.initialize();
+    try {
+      const productionId = 'prod-auto-shorts';
+      const sourceVideo = path.join(directory, 'long.mp4');
+      const audioPath = path.join(directory, 'narration.m4a');
+      await runFFmpeg([
+        '-y', '-f', 'lavfi', '-i', 'color=c=#102040:s=640x360:r=24:d=8',
+        '-f', 'lavfi', '-i', 'sine=frequency=330:duration=8',
+        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', sourceVideo
+      ]);
+      await fs.writeFile(audioPath, Buffer.from('narration'));
+      const production = {
+        id: productionId, status: 'needs_review',
+        strategy: { topic: 'Light speed train' },
+        script: { title: 'What If You Rode a Near-Light-Speed Train?', hook: 'What if a train could almost reach light speed?', mainContent: { sections: [{ content: 'Time would slow down for you. But something strange happens at the station.' }] } },
+        seo: { title: 'Light speed train', description: 'Space what-if.', tags: ['space'] },
+        assets: { finalVideo: { path: sourceVideo, simulated: false, duration: 8 }, audio: { path: audioPath, status: 'ready', simulated: false } },
+        timeline: {}, priority: 50, scheduledPublishTime: new Date(Date.now() + 86400000).toISOString()
+      };
+      await db.saveProductionData(production);
+      await db.saveProductionSnapshot(production);
+      const publishing = new PublishingSchedulingAgent(db, {});
+      const service = new ShortsRepurposingService(db, publishing, { dataRoot: path.join(directory, 'shorts'), width: 360, height: 640, logger: this.logger });
+      // No scene rows exist (stock/hybrid render) — auto Shorts must still work.
+      const clips = await service.autoCreate(productionId, { count: 3 });
+      if (!clips.length || clips[0].status !== 'rendered') throw new Error(`Auto Short did not render: ${clips[0]?.error}`);
+      if (!/Full video ↑/.test(clips[0].title) || !/#Shorts/.test(clips[0].description)) throw new Error('Auto Short packaging is missing the full-video pointer');
+      const probe = await new Promise(resolve => require('child_process').execFile(
+        require('./utils/ffmpeg').getFFmpegPath(), ['-hide_banner', '-i', clips[0].outputPath],
+        (_error, _stdout, stderr) => resolve((/Video:.*?(\d{2,5})x(\d{2,5})/.exec(stderr) || []).slice(1, 3).join(','))
+      ));
+      if (probe !== '360,640') throw new Error(`Auto Short is not vertical: ${probe}`);
+      if (!await hasAudioStream(clips[0].outputPath)) throw new Error('Auto Short lost the narration audio');
+      const duration = await getMediaDuration(clips[0].outputPath);
+      if (Math.abs(duration - 10.5) > 0.6) throw new Error(`Auto Short duration ${duration}s should include the 2.5s teaser card`);
+
+      // Publishing waits for the parent video, then links it.
+      const shortEntry = { productionId: clips[0].id, metadata: { contentType: 'short', sourceProductionId: productionId, seo: { description: clips[0].description } } };
+      await assert.rejects(publishing.linkShortToParent(shortEntry), error => error.code === 'PARENT_NOT_LIVE');
+      await db.saveScheduleEntry({ productionId, title: 'Long', publishTime: new Date().toISOString(), status: 'scheduled', priority: 50, metadata: {}, createdAt: new Date().toISOString() });
+      const parent = await db.getLatestScheduleEntry(productionId);
+      Object.assign(parent, { status: 'published', youtubeId: 'LONG123', youtubeUrl: 'https://www.youtube.com/watch?v=LONG123' });
+      await db.updateScheduleEntry(parent);
+      await publishing.linkShortToParent(shortEntry);
+      if (!shortEntry.metadata.seo.description.includes('https://www.youtube.com/watch?v=LONG123') || /link added when/.test(shortEntry.metadata.seo.description)) {
+        throw new Error('Short description was not linked to the live full video');
+      }
+    } finally {
+      await db.close();
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+    this.logger.info('Auto Shorts cliffhanger test completed successfully');
   }
 
   async testProvenanceDesk() {
@@ -4354,6 +4665,65 @@ class SystemTest {
       throw Object.assign(new Error('Quota exceeded: GenerateRequestsPerDayPerProjectPerModel-FreeTier'), { status: 429 });
     }));
     assert.strictEqual(calls, 1, 'daily quota errors must not be retried');
+
+    // 503 "high demand" / network errors: retried with backoff, then a fallback model, with a timeout.
+    const { isTransientError } = require('./utils/ai-text-service');
+    assert(isTransientError(Object.assign(new Error('The model is overloaded'), { status: 503 })));
+    assert(isTransientError(new Error('This model is currently experiencing high demand. UNAVAILABLE')));
+    assert(isTransientError(new TypeError('fetch failed')));
+    assert(!isTransientError(Object.assign(new Error('API key not valid'), { status: 400 })));
+    waits.length = 0;
+    calls = 0;
+    assert.strictEqual(await service._withRateLimitRetry(async () => {
+      calls++;
+      if (calls < 3) throw Object.assign(new Error('UNAVAILABLE: high demand'), { status: 503 });
+      return 'recovered';
+    }), 'recovered');
+    assert.deepStrictEqual(waits, [5000, 10000]);
+    const savedTimeout = process.env.AI_REQUEST_TIMEOUT_MS;
+    const savedTransient = process.env.AI_TRANSIENT_MAX_RETRIES;
+    process.env.AI_REQUEST_TIMEOUT_MS = '50';
+    process.env.AI_TRANSIENT_MAX_RETRIES = '0';
+    try {
+      await assert.rejects(service._withRateLimitRetry(() => new Promise(() => {})), err => err.code === 'AI_REQUEST_TIMEOUT');
+      const models = [];
+      const flaky = new AITextService({});
+      flaky.sleep = async () => {};
+      flaky.model = 'gemini-4-hydrogen';
+      flaky.gemini = { models: { generateContent: async request => {
+        models.push(request.model);
+        if (request.model === 'gemini-4-hydrogen') throw Object.assign(new Error('high demand'), { status: 503 });
+        return { text: 'from fallback' };
+      } } };
+      assert.strictEqual(await flaky.generateText('hi'), 'from fallback');
+      assert.deepStrictEqual(models, ['gemini-4-hydrogen', 'gemini-3.8-flash']);
+
+      // Every Gemini model exhausted -> local Ollama model picked for a 6 GB GPU.
+      const { pickLocalModel } = require('./utils/ai-text-service');
+      const gb = 1024 ** 3;
+      assert.strictEqual(pickLocalModel([{ name: 'llama3.3:latest', size: 42 * gb }, { name: 'llama3.2:latest', size: 2 * gb }, { name: 'nomic-embed-text:latest', size: 0.3 * gb }]), 'llama3.2:latest');
+      assert.strictEqual(pickLocalModel([{ name: 'gemma3:4b', size: 3.3 * gb }, { name: 'qwen3:8b', size: 5.2 * gb }]), 'qwen3:8b');
+      assert.strictEqual(pickLocalModel([{ name: 'llama3.3:70b', size: 42 * gb }]), null);
+      const exhausted = new AITextService({});
+      exhausted.sleep = async () => {};
+      exhausted.model = 'gemini-4-hydrogen';
+      exhausted.providerName = 'Google Gemini';
+      const tried = [];
+      exhausted.gemini = { models: { generateContent: async request => {
+        tried.push(request.model);
+        throw Object.assign(new Error('Quota exceeded: GenerateRequestsPerDayPerProjectPerModel-FreeTier'), { status: 429 });
+      } } };
+      exhausted._resolveLocalFallback = async () => ({ model: 'llama3.2:latest', baseURL: 'http://127.0.0.1:11434/v1' });
+      exhausted._localClient = { baseURL: 'http://127.0.0.1:11434/v1', chat: { completions: { create: async request => {
+        tried.push(`ollama:${request.model}`);
+        return { choices: [{ message: { content: '<think>plan</think>Local script' } }] };
+      } } } };
+      assert.strictEqual(await exhausted.generateText('hi'), 'Local script');
+      assert.deepStrictEqual(tried, ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite', 'ollama:llama3.2:latest']);
+    } finally {
+      if (savedTimeout === undefined) delete process.env.AI_REQUEST_TIMEOUT_MS; else process.env.AI_REQUEST_TIMEOUT_MS = savedTimeout;
+      if (savedTransient === undefined) delete process.env.AI_TRANSIENT_MAX_RETRIES; else process.env.AI_TRANSIENT_MAX_RETRIES = savedTransient;
+    }
 
     // Grounding: tools are added when enabled and dropped when the key cannot use them.
     const previousGrounding = process.env.GEMINI_SEARCH_GROUNDING;
