@@ -193,17 +193,100 @@ function buildSRT(scenes, totalDuration, options = {}) {
   }).join('\n');
 }
 
+// Average advance width of Arial Bold glyphs as a fraction of the font size.
+// Deliberately conservative (wide) so the fit check errs toward smaller text.
+function charWidthEm(char) {
+  if (char === ' ') return 0.3;
+  if (/[MW@%]/.test(char)) return 0.95;
+  if (/[A-Z0-9#&?]/.test(char)) return 0.74;
+  if (/[mw]/.test(char)) return 0.9;
+  if (/[ijl.,;:'!|]/.test(char)) return 0.3;
+  if (/[a-z]/.test(char)) return 0.6;
+  return 0.65;
+}
+
+function estimateTextWidth(text, fontSize) {
+  return [...String(text || '')].reduce((sum, char) => sum + charWidthEm(char), 0) * Number(fontSize || 0);
+}
+
+function wrapCaptionWords(words = [], maxChars = 20) {
+  const lines = [];
+  let current = '';
+  for (const word of words) {
+    if (current && current.length + 1 + word.length > maxChars) {
+      lines.push(current);
+      current = word;
+    } else {
+      current = current ? `${current} ${word}` : word;
+    }
+  }
+  if (current) lines.push(current);
+  return lines;
+}
+
+// Vertical (9:16) caption layout: at most `maxLines` lines of ~maxChars and a
+// font size that keeps the widest line (including the active-word pop scale)
+// inside the frame minus side margins. Bottom margin keeps text out of the
+// YouTube Shorts UI (bottom ~20%) in the lower-middle of the frame.
+function verticalCaptionLayout(style, width = 1080, height = 1920) {
+  const maxChars = Math.max(10, Number(process.env.SHORTS_CAPTION_MAX_CHARS) || (style.uppercase ? 18 : 22));
+  const marginH = Math.round(width * 0.07);
+  const popScale = style.popAnimation ? 1.12 : 1;
+  const baseFont = Math.round((style.fontSize9x16 || 76) * (width / 1080));
+  return {
+    maxChars,
+    maxLines: 2,
+    marginH,
+    marginV: Math.round(height * 0.27),
+    usableWidth: width - marginH * 2,
+    popScale,
+    baseFont
+  };
+}
+
+function fitFontSize(lines, baseFont, usableWidth, popScale = 1, outline = 0) {
+  const widest = Math.max(1, ...lines.map(line => estimateTextWidth(line, 1)));
+  const fit = Math.floor((usableWidth - outline * 2) / (widest * popScale));
+  return Math.max(28, Math.min(baseFont, fit));
+}
+
+// Groups timed words into on-screen chunks that wrap into <= maxLines lines.
+function chunkWordsForLayout(timedWords, layout, uppercase, wordsPerChunk) {
+  const chunks = [];
+  let group = [];
+  const fits = candidate => wrapCaptionWords(candidate.map(item => (uppercase ? item.word.toUpperCase() : item.word)), layout.maxChars).length <= layout.maxLines;
+  for (const item of timedWords) {
+    const candidate = [...group, item];
+    if (group.length && (candidate.length > wordsPerChunk || !fits(candidate))) {
+      chunks.push(group);
+      group = [item];
+    } else {
+      group = candidate;
+    }
+    // End a caption at sentence punctuation so phrases read naturally.
+    if (/[.!?]$/.test(item.word) && group.length >= 2) {
+      chunks.push(group);
+      group = [];
+    }
+  }
+  if (group.length) chunks.push(group);
+  return chunks.map(words => ({ words, start: words[0].start, end: words[words.length - 1].end }));
+}
+
 function buildKineticASS(scenes, totalDuration, options = {}) {
   const style = getCaptionStyle(options.styleId || 'kinetic-pop');
   const width = Number(options.width || 1080);
   const height = Number(options.height || 1920);
   const vertical = height >= width;
-  const fontSize = vertical ? (style.fontSize9x16 || 76) : (style.fontSize16x9 || 56);
-  const marginV = vertical ? (style.marginV9x16 || 320) : (style.marginV16x9 || 80);
-  const marginH = vertical ? 64 : 110;
+  const layout = vertical ? verticalCaptionLayout(style, width, height) : null;
+  const fontSize = vertical ? layout.baseFont : (style.fontSize16x9 || 56);
+  const marginV = vertical ? layout.marginV : (style.marginV16x9 || 80);
+  const marginH = vertical ? layout.marginH : 110;
 
   const timedWords = buildTimedWords(scenes, totalDuration);
-  const chunks = chunkTimedWords(timedWords, style.wordsPerChunk || 3);
+  const chunks = vertical
+    ? chunkWordsForLayout(timedWords, layout, style.uppercase, Math.max(style.wordsPerChunk || 3, 6))
+    : chunkTimedWords(timedWords, style.wordsPerChunk || 3);
 
   const header = [
     '[Script Info]',
@@ -223,13 +306,31 @@ function buildKineticASS(scenes, totalDuration, options = {}) {
 
   const events = [];
   const hasWordHighlight = style.highlightColour && style.highlightColour !== style.primaryColour;
+  const outline = Number(style.outline ?? 5);
 
   for (const chunk of chunks) {
+    const tokens = chunk.words.map(item => (style.uppercase ? item.word.toUpperCase() : item.word));
+    // Vertical: manual line breaks (<= 2 lines) and a per-caption font size
+    // that keeps the widest line inside the safe width (WrapStyle 2 = no auto wrap).
+    let lineOf = tokens.map(() => 0);
+    let sizeTag = '';
+    if (vertical) {
+      const lines = wrapCaptionWords(tokens, layout.maxChars);
+      let wordIndex = 0;
+      lineOf = [];
+      lines.forEach((line, lineIndex) => {
+        line.split(' ').forEach(() => { lineOf[wordIndex++] = lineIndex; });
+      });
+      const fitted = fitFontSize(lines, fontSize, layout.usableWidth, layout.popScale, outline);
+      if (fitted !== fontSize) sizeTag = `{\\fs${fitted}}`;
+    }
+    const joinTokens = rendered => rendered.map((token, index) => (
+      index === 0 ? token : `${lineOf[index] !== lineOf[index - 1] ? '\\N' : ' '}${token}`
+    )).join('');
+
     if (!hasWordHighlight) {
-      const lineText = chunk.words
-        .map(item => escapeAssText(style.uppercase ? item.word.toUpperCase() : item.word))
-        .join(' ');
-      events.push(`Dialogue: 0,${assTimestamp(chunk.start)},${assTimestamp(chunk.end)},Default,,0,0,0,,${lineText}`);
+      const lineText = joinTokens(tokens.map(escapeAssText));
+      events.push(`Dialogue: 0,${assTimestamp(chunk.start)},${assTimestamp(chunk.end)},Default,,0,0,0,,${sizeTag}${lineText}`);
       continue;
     }
 
@@ -244,22 +345,48 @@ function buildKineticASS(scenes, totalDuration, options = {}) {
         ? '{\\fscx96\\fscy96\\t(0,85,\\fscx104\\fscy104)\\t(85,150,\\fscx100\\fscy100)}'
         : '';
 
-      const renderedWords = chunk.words.map((item, wordIndex) => {
-        const token = escapeAssText(style.uppercase ? item.word.toUpperCase() : item.word);
+      const renderedWords = joinTokens(tokens.map((word, wordIndex) => {
+        const token = escapeAssText(word);
         if (wordIndex === activeIndex) {
           const activePop = style.popAnimation ? '\\fscx112\\fscy112' : '';
-          return `{\\c${style.highlightColour}${activePop}}${token}{\\r}`;
+          return `{\\c${style.highlightColour}${activePop}}${token}{\\r${sizeTag ? sizeTag.slice(1, -1) : ''}}`;
         }
         return token;
-      }).join(' ');
+      }));
 
       events.push(
-        `Dialogue: 0,${assTimestamp(eventStart)},${assTimestamp(eventEnd)},Default,,0,0,0,,${popTag}${renderedWords}`
+        `Dialogue: 0,${assTimestamp(eventStart)},${assTimestamp(eventEnd)},Default,,0,0,0,,${sizeTag}${popTag}${renderedWords}`
       );
     }
   }
 
   return `${header.join('\n')}\n${events.join('\n')}\n`;
+}
+
+// Returns the vertical caption layout (lines + font size per on-screen caption)
+// so callers/tests can verify nothing overflows the frame.
+function layoutVerticalCaptions(scenes, totalDuration, options = {}) {
+  const style = getCaptionStyle(options.styleId || 'kinetic-pop');
+  const width = Number(options.width || 1080);
+  const height = Number(options.height || 1920);
+  const layout = verticalCaptionLayout(style, width, height);
+  const timedWords = buildTimedWords(scenes, totalDuration);
+  const chunks = chunkWordsForLayout(timedWords, layout, style.uppercase, Math.max(style.wordsPerChunk || 3, 6));
+  return {
+    ...layout,
+    width,
+    height,
+    captions: chunks.map(chunk => {
+      const tokens = chunk.words.map(item => (style.uppercase ? item.word.toUpperCase() : item.word));
+      const lines = wrapCaptionWords(tokens, layout.maxChars);
+      return {
+        start: chunk.start,
+        end: chunk.end,
+        lines,
+        fontSize: fitFontSize(lines, layout.baseFont, layout.usableWidth, layout.popScale, Number(style.outline ?? 5))
+      };
+    })
+  };
 }
 
 function escapeFFmpegFilterPath(filePath) {
@@ -314,6 +441,9 @@ module.exports = {
   buildTimedWords,
   buildSRT,
   buildKineticASS,
+  layoutVerticalCaptions,
+  estimateTextWidth,
+  wrapCaptionWords,
   buildBurnFilter,
   escapeFFmpegFilterPath,
   writeCaptionArtifacts

@@ -84,6 +84,7 @@ class SystemTest {
       { name: 'Local LLM (Ollama/LM Studio) & Local TTS', test: () => this.testLocalStackProviders() },
       { name: 'Free Stock Video Pipeline (SAR, NASA, FFmpeg Slideshow, Thumbnail)', test: () => this.testFreeStockVideoPipeline() },
       { name: 'Render Hang Fix, Timeout & Audio Mux', test: () => this.testRenderHangFixAndAudioMux() },
+      { name: 'Narration Normalizer, Scene Visuals, Deep Research & Shorts Captions', test: () => this.testVideoQualityFixes() },
       { name: 'News Feeds, Rate Limits, Grounding & Own-Voice TTS', test: () => this.testNewsAndFreeTierStack() },
       { name: 'URL/GitHub Ingest & Multi-Platform Export Pack', test: () => this.testSourceIngestAndExportPack() },
       { name: 'MCP Server Protocol & Tools', test: () => this.testMCPServer() },
@@ -4435,6 +4436,139 @@ class SystemTest {
       assert.strictEqual(generator.shouldBurnCaptions({ captionsPath: 'x.srt', orientation: 'portrait' }), true);
       assert.strictEqual(generator.shouldBurnCaptions({ captionsPath: 'x.srt' }), false);
     } finally {
+      await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  async testVideoQualityFixes() {
+    const assert = require('assert');
+    const fs = require('fs').promises;
+    const os = require('os');
+    const { normalizeForTTS } = require('./utils/tts-text-normalizer');
+    const { AIVideoGenerator } = require('./utils/ai-video-generator');
+    const { StockBRollService, isBlockedStockItem } = require('./utils/stock-broll-service');
+    const { buildVisualBeats, extractCallout } = require('./utils/visual-beats');
+    const { layoutVerticalCaptions } = require('./utils/kinetic-captions-service');
+    const { speechIntervalsFromSilence, alignTextToSpeech } = require('./utils/shorts-repurposing-service');
+    const { analyzeRepetition } = require('./utils/script-quality');
+    const { discoverRelatedSources, parseDuckDuckGoHtml, researchQuery } = require('./utils/deep-research');
+    const { ProductionManagementAgent } = require('./agents/production-management-agent');
+    const { ScriptWriterAgent } = require('./agents/script-writer-agent');
+    const savedEnv = { ...process.env };
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'yaa-quality-'));
+
+    try {
+      // 1) Narration normalizer: "Dec." must not end the sentence.
+      const spoken = normalizeForTTS('Launch on Dec. 16, 2026 | the ISS crew. Later the ISS moves 7.66 km/s, 45% faster, \u00b12 \u00b0C & more.');
+      assert.ok(spoken.includes('December sixteenth, twenty twenty-six'), spoken);
+      assert.ok(!/Dec\./.test(spoken) && !spoken.includes('|'), spoken);
+      assert.ok(spoken.includes('International Space Station'), spoken);
+      assert.ok(/kilometers per second/.test(spoken) && /percent/.test(spoken), spoken);
+      assert.ok(/plus or minus/.test(spoken) && /degrees Celsius/.test(spoken) && / and /.test(spoken), spoken);
+
+      // TTS never reads "Section N:" headings or template bullet lists.
+      const production = Object.create(ProductionManagementAgent.prototype);
+      const tts = production.formatScriptForTTS({
+        hook: { text: 'Hook line.' },
+        introduction: { topicIntro: 'Context line.' },
+        mainContent: { sections: [{ title: 'Physics', content: ['Light is fast.'] }] },
+        conclusion: { recap: ['We covered the key points:', 'Final recap.'], finalThought: 'Bye.' },
+        callToAction: { subscribe: 'Subscribe.' }
+      });
+      assert.ok(!/Section|Physics|key points|undefined/.test(tts), tts);
+      assert.ok(tts.indexOf('Hook line.') < tts.indexOf('Subscribe.'));
+
+      // Shorts/local voice never runs faster than TTS_MAX_SPEED (default 1.05).
+      process.env.LOCAL_TTS_SPEED = '1.4';
+      delete process.env.TTS_MAX_SPEED;
+      assert.strictEqual(new AIVideoGenerator({}).buildLocalTtsPayload('hi', 'me.wav').speed, 1.05);
+
+      // 2) Outro/subscribe animations are blocked from stock picks.
+      assert.ok(isBlockedStockItem({ label: 'subscribe button thanks for watching' }));
+      assert.ok(!isBlockedStockItem({ label: 'spiral galaxy stars' }));
+
+      // 3) Visual beats: 3-7 s shots covering the narration, with stat callouts.
+      const narration = 'A light-year is about 9.46 trillion km. Light from the Sun takes 8 minutes to reach Earth. '
+        + 'Voyager 1 travels at 17 km/s. Even so it would take tens of thousands of years to reach the nearest star. '
+        + 'Proxima Centauri sits 4.24 light-years away. Engineers dream of light sails pushed by lasers. '
+        + 'Those sails would weigh only a few grams. Dust grains would hit them like bullets.';
+      const beats = buildVisualBeats(narration, { totalSeconds: 60, context: 'interstellar travel' });
+      const total = beats.reduce((sum, beat) => sum + beat.seconds, 0);
+      assert.ok(Math.abs(total - 60) < 0.05, `beats sum ${total}`);
+      assert.ok(beats.length >= 8 && beats.every(beat => beat.seconds >= 2 && beat.seconds <= 7.6), JSON.stringify(beats.map(b => b.seconds)));
+      assert.ok(beats.every(beat => beat.query));
+      assert.ok(/17 km\/s/.test(extractCallout('Voyager 1 travels at 17 km/s today') || ''));
+
+      // Unique assets per beat (no reuse), blocked items skipped.
+      const jpeg = Buffer.alloc(2048, 1);
+      const hits = [99, 1, 2, 3, 4, 5].map(id => ({
+        id, tags: id === 99 ? 'subscribe, button' : 'space, stars', pageURL: `https://pixabay.com/photos/space-${id}/`, largeImageURL: `https://cdn.example/${id}.jpg`, user: 'u'
+      }));
+      const fakeFetch = async (url) => {
+        if (url.startsWith('https://pixabay.com/api/videos')) return { ok: true, json: async () => ({ hits: [] }) };
+        if (url.startsWith('https://pixabay.com/api/')) return { ok: true, json: async () => ({ hits }) };
+        return { ok: true, arrayBuffer: async () => jpeg };
+      };
+      const stock = new StockBRollService({}, { pexelsApiKey: null, pixabayApiKey: 'k', nasaImages: false, cacheDir: dir, fetchImpl: fakeFetch, logger: this.logger });
+      const picks = await stock.fetchUniqueForBeats(beats.slice(0, 5).map((beat, index) => ({ ...beat, index })), { clipRatio: 0 });
+      const ids = picks.map(pick => pick.asset.externalId);
+      assert.strictEqual(picks.length, 5);
+      assert.strictEqual(new Set(ids).size, ids.length, `asset reused: ${ids}`);
+      assert.ok(!ids.includes('99'), 'subscribe animation was picked');
+
+      // 4) Repetition check + deep research.
+      const robotic = analyzeRepetition('NASA delays Artemis launch. NASA delays Artemis launch to 2026, officials say. NASA delays Artemis launch again.', 'NASA delays Artemis launch');
+      assert.ok(robotic.repetitive && robotic.titleMentions === 3);
+      assert.ok(!analyzeRepetition('The rocket is tall. Engineers found a leak in a valve. Weather also matters for timing.', 'NASA delays Artemis launch').repetitive);
+      assert.strictEqual(researchQuery('What If You Rode a Near-Light-Speed Train to the Stars?'), 'Rode a Near-Light-Speed Train to the Stars');
+      const ddg = parseDuckDuckGoHtml('<a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.nasa.gov%2Fartemis%2F&amp;rut=x">Artemis <b>II</b></a><a class="result__a" href="https://www.youtube.com/watch?v=1">vid</a>');
+      assert.deepStrictEqual(ddg.map(item => item.url), ['https://www.nasa.gov/artemis/']);
+      const researchFetch = async (url) => {
+        if (url.includes('list=search')) return { ok: true, json: async () => ({ query: { search: [{ title: 'Artemis II' }] } }) };
+        if (url.includes('/page/summary/')) return { ok: true, json: async () => ({ type: 'standard', title: 'Artemis II', extract: 'Artemis II is a crewed lunar flyby.', content_urls: { desktop: { page: 'https://en.wikipedia.org/wiki/Artemis_II' } } }) };
+        if (url.startsWith('https://html.duckduckgo.com/')) return { ok: true, text: async () => '<a class="result__a" href="https://example.com/a">Other</a><a class="result__a" href="https://www.nasa.gov/artemis/">NASA</a>' };
+        return { ok: false, status: 404 };
+      };
+      const related = await discoverRelatedSources('NASA delays Artemis II', { fetchImpl: researchFetch, limit: 3, knownUrls: ['https://example.com/a'] });
+      assert.deepStrictEqual(related.map(item => item.url), ['https://en.wikipedia.org/wiki/Artemis_II', 'https://www.nasa.gov/artemis/']);
+      assert.ok(related[0].excerpt.includes('lunar flyby'));
+      process.env.DEEP_RESEARCH = 'false';
+      assert.deepStrictEqual(await discoverRelatedSources('x', { fetchImpl: researchFetch }), []);
+      delete process.env.DEEP_RESEARCH;
+
+      // Script writer: repetitive draft triggers one rewrite; AI intro/conclusion are used.
+      const writer = new ScriptWriterAgent({ saveScript: async () => {} }, {});
+      const repetitive = { title: 'NASA delays Artemis launch', hook: 'NASA delays Artemis launch.', introduction: 'NASA delays Artemis launch.', sections: [{ title: 'A', content: ['NASA delays Artemis launch again.'] }] };
+      const fresh = { title: 'Why Artemis II waited', hook: 'A valve stopped a moon mission.', introduction: 'Engineers found a hydrogen leak.', sections: [{ title: 'Leak', content: ['Cold hydrogen shrinks seals.'] }], conclusion: { recap: ['Safety beat schedule.'], finalThought: 'Would you fly?' } };
+      let rewrites = 0;
+      writer.aiTextService = { generateText: async () => { rewrites += 1; return JSON.stringify(fresh); } };
+      assert.strictEqual((await writer.fixRepetitiveScript(repetitive, 'prompt')).title, fresh.title);
+      assert.strictEqual(rewrites, 1);
+      assert.strictEqual(writer.normalizeAIIntroduction(fresh.introduction).topicIntro, 'Engineers found a hydrogen leak.');
+      assert.deepStrictEqual(writer.normalizeAIConclusion(fresh.conclusion).recap, ['Safety beat schedule.']);
+
+      // 5) Shorts captions: aligned to measured speech and always inside the frame.
+      const speech = speechIntervalsFromSilence('[silencedetect] silence_start: 4.0\n[silencedetect] silence_end: 6.0 | silence_duration: 2.0', 10);
+      assert.deepStrictEqual(speech, [{ start: 0, end: 4 }, { start: 6, end: 10 }]);
+      const aligned = alignTextToSpeech(['one two three four', 'five six seven eight'], speech, 10);
+      assert.ok(aligned.some(scene => scene.scriptText === '' && scene.duration >= 1.9), 'pause not kept silent');
+      const alignedTotal = aligned.reduce((sum, scene) => sum + scene.duration, 0);
+      assert.ok(Math.abs(alignedTotal - 10) < 0.05, `aligned ${alignedTotal}`);
+      const layout = layoutVerticalCaptions([
+        { scriptText: 'Supercalifragilistic interstellar propulsion systems accelerate spacecraft toward Proxima Centauri b.', duration: 6 },
+        { scriptText: 'Dust grains become bullets at relativistic velocities.', duration: 4 }
+      ], 10, { width: 1080, height: 1920 });
+      assert.ok(layout.captions.length > 1);
+      for (const caption of layout.captions) {
+        assert.ok(caption.lines.length <= 2, `too many lines: ${caption.lines}`);
+        for (const line of caption.lines) {
+          const width = require('./utils/kinetic-captions-service').estimateTextWidth(line, caption.fontSize) * layout.popScale;
+          assert.ok(width <= layout.usableWidth + 1, `"${line}" ${width}px overflows ${layout.usableWidth}px`);
+        }
+      }
+      assert.ok(layout.marginV >= 1920 * 0.2, 'captions sit in the YouTube UI zone');
+    } finally {
+      process.env = savedEnv;
       await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
     }
   }

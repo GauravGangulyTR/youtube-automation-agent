@@ -16,8 +16,25 @@ const STOP_WORDS = new Set([
   'happen', 'happens', 'happened', 'really', 'actually', 'ever', 'imagine', 'explained',
   'rode', 'ride', 'riding', 'went', 'goes', 'going', 'took', 'take', 'thing', 'things',
   'section', 'part', 'introduction', 'intro', 'conclusion', 'hook', 'relevant', 'visual',
-  'clear', 'storytelling', 'supporting', 'video', 'topic', 'near', 'truth', 'secret'
+  'clear', 'storytelling', 'supporting', 'video', 'topic', 'near', 'truth', 'secret',
+  // Call-to-action words pull "subscribe button" / "thanks for watching" animations
+  'subscribe', 'subscribed', 'subscribers', 'watch', 'watching', 'thanks', 'thank', 'comment',
+  'comments', 'channel', 'notification', 'bell', 'click', 'button', 'welcome', 'everyone'
 ]);
+
+// Stock results that are YouTube chrome/end-screen graphics rather than footage.
+// They ended up as the first shot of a video (an outro at the hook).
+const BLOCKED_STOCK_PATTERN = /\b(subscribe|subscription|thanks? for watching|thank you for watching|like button|end ?screen|outro|intro|green ?screen|chroma|youtube|you tube|bell icon|notification bell|logo|lower third|title card|countdown|watermark|social media icons?|click here)\b/i;
+
+function isBlockedStockItem(item) {
+  return BLOCKED_STOCK_PATTERN.test(String(item?.label || ''));
+}
+
+// Pexels page URLs end in a descriptive slug ("/video/subscribe-button-123/").
+function slugText(url = '') {
+  const match = String(url || '').match(/\/(?:photo|video)\/([^/?#]+)/i);
+  return match ? match[1].replace(/-\d+$/, '').replace(/-/g, ' ') : '';
+}
 
 // Niche hints bias stock searches toward the channel's subject, so a space video
 // about a "light-speed train" searches for spaceflight instead of bullet trains.
@@ -132,6 +149,7 @@ class StockBRollService {
         creatorUrl: 'https://images.nasa.gov',
         license: 'NASA media (generally not copyrighted; follow NASA media usage guidelines, no endorsement implied, check third-party credits)',
         title: data.title || null,
+        label: `${data.title || ''} ${(data.keywords || []).join(' ')}`,
         width: null,
         height: null,
         duration: null
@@ -160,6 +178,7 @@ class StockBRollService {
         externalId: String(photo.id),
         downloadUrl: photo.src?.large2x || photo.src?.original || photo.src?.landscape,
         sourceUrl: photo.url,
+        label: `${photo.alt || ''} ${slugText(photo.url)}`,
         creator: photo.photographer || 'Pexels contributor',
         creatorUrl: photo.photographer_url || 'https://www.pexels.com',
         license: 'Pexels License (free commercial use, no attribution required)',
@@ -180,6 +199,7 @@ class StockBRollService {
         externalId: String(video.id),
         downloadUrl: preferred.link,
         sourceUrl: video.url,
+        label: slugText(video.url),
         creator: video.user?.name || 'Pexels contributor',
         creatorUrl: video.user?.url || 'https://www.pexels.com',
         license: 'Pexels License (free commercial use, no attribution required)',
@@ -210,6 +230,7 @@ class StockBRollService {
         externalId: String(hit.id),
         downloadUrl: hit.largeImageURL || hit.webformatURL,
         sourceUrl: hit.pageURL,
+        label: `${hit.tags || ''} ${slugText(hit.pageURL)}`,
         creator: hit.user || 'Pixabay contributor',
         creatorUrl: hit.user ? `https://pixabay.com/users/${encodeURIComponent(hit.user)}-${hit.user_id || ''}/` : 'https://pixabay.com',
         license: 'Pixabay Content License (free commercial use)',
@@ -228,6 +249,7 @@ class StockBRollService {
         externalId: String(hit.id),
         downloadUrl: candidate.url,
         sourceUrl: hit.pageURL,
+        label: `${hit.tags || ''} ${slugText(hit.pageURL)}`,
         creator: hit.user || 'Pixabay contributor',
         creatorUrl: hit.user ? `https://pixabay.com/users/${encodeURIComponent(hit.user)}-${hit.user_id || ''}/` : 'https://pixabay.com',
         license: 'Pixabay Content License (free commercial use)',
@@ -243,18 +265,20 @@ class StockBRollService {
     if (this.useNasaFor(niche, options.mediaType)) providers.push(['NASA', () => this.searchNasa(query, options)]);
     if (this.pexelsApiKey) providers.push(['Pexels', () => this.searchPexels(query, options)]);
     if (this.pixabayApiKey) providers.push(['Pixabay', () => this.searchPixabay(query, options)]);
+    const combined = [];
     for (const [name, run] of providers) {
       try {
-        let results = await run();
+        let results = (await run()).filter(item => !isBlockedStockItem(item));
         // Pixabay videos have no orientation filter; a vertical phone clip
         // cropped into a 16:9 frame looks broken, so drop them for landscape.
         if (options.orientation === 'landscape') results = results.filter(item => !isPortrait(item));
-        if (results.length) return results;
+        if (results.length && !options.allProviders) return results;
+        combined.push(...results);
       } catch (error) {
         this.logger.warn(`${name} stock search failed: ${error.message}`);
       }
     }
-    return [];
+    return combined;
   }
 
   async search(prompt, options = {}) {
@@ -308,10 +332,13 @@ class StockBRollService {
     const seenIds = options.seenIds || new Set();
     const scenePrompts = prompts.length === 1 && maxClips > 1 ? Array(maxClips).fill(prompts[0]) : prompts.slice(0, maxClips);
 
-    for (const prompt of scenePrompts) {
+    for (const [promptIndex, prompt] of scenePrompts.entries()) {
       try {
-        const { query, results } = await this.search(prompt, { mediaType, orientation, perPage: 4, context: options.context });
-        const picked = results.find(item => !seenIds.has(`${item.provider}:${item.externalId}`)) || results[0];
+        const { query, results } = await this.search(prompt, { mediaType, orientation, perPage: 8, context: options.context });
+        // Never repeat an asset within a video; reuse only as a last resort so
+        // a scene is not left with a placeholder.
+        const lastChance = !downloaded.length && promptIndex === scenePrompts.length - 1;
+        const picked = results.find(item => !seenIds.has(`${item.provider}:${item.externalId}`)) || (lastChance ? results[0] : null);
         if (!picked) continue;
         seenIds.add(`${picked.provider}:${picked.externalId}`);
         const saved = await this.downloadAsset(picked);
@@ -334,6 +361,72 @@ class StockBRollService {
 
     return downloaded;
   }
+
+  withProvenance(saved, query) {
+    const publisher = { pexels: 'Pexels', pixabay: 'Pixabay', nasa: 'NASA Image and Video Library' }[saved.provider] || saved.provider;
+    return {
+      ...saved,
+      query,
+      provenanceSource: {
+        title: `${saved.provider.toUpperCase()} stock ${saved.mediaType} by ${saved.creator}`,
+        url: saved.sourceUrl,
+        sourceType: 'asset_license',
+        publisher,
+        notes: `${saved.license}. Asset ID: ${saved.externalId}. Query: "${query}".`
+      }
+    };
+  }
+
+  // One unique asset per visual beat. Mixes clips and stills (clipRatio of
+  // beats try video first), searches every configured provider, caches each
+  // query's results, and never uses the same asset twice in one video.
+  // Returns [{ beatIndex, asset }] in beat order; beats with nothing usable are omitted.
+  async fetchUniqueForBeats(beats = [], options = {}) {
+    const orientation = options.orientation || 'landscape';
+    const clipRatio = Math.min(1, Math.max(0, Number(options.clipRatio ?? process.env.VISUAL_CLIP_RATIO ?? 0.35)));
+    const hasVideoProvider = Boolean(this.pexelsApiKey || this.pixabayApiKey);
+    const seenIds = options.seenIds || new Set();
+    const cache = new Map();
+    const picks = [];
+    let clipCredit = 0;
+    const niche = options.niche ?? detectVisualNiche(`${options.context || ''} ${beats.map(beat => beat.text).join(' ').slice(0, 4000)}`)?.niche ?? null;
+
+    const candidates = async (query, mediaType) => {
+      const key = `${mediaType}:${query}`;
+      if (!cache.has(key)) {
+        cache.set(key, this.searchProviders(query, { mediaType, orientation, perPage: 12, allProviders: true }, niche).catch(() => []));
+      }
+      return cache.get(key);
+    };
+
+    for (const beat of beats) {
+      clipCredit += clipRatio;
+      const wantClip = hasVideoProvider && clipCredit >= 1;
+      const order = wantClip ? ['video', 'photo'] : ['photo', 'video'];
+      const queries = [...new Set([beat.query, ...(beat.queries || [])].filter(Boolean))].slice(0, 3);
+      let picked = null;
+      let pickedQuery = null;
+      for (const mediaType of order) {
+        if (mediaType === 'video' && !hasVideoProvider) continue;
+        for (const query of queries) {
+          const results = await candidates(query, mediaType);
+          picked = results.find(item => !seenIds.has(`${item.provider}:${item.externalId}`));
+          if (picked) { pickedQuery = query; break; }
+        }
+        if (picked) break;
+      }
+      if (!picked) continue;
+      if (picked.mediaType === 'video') clipCredit -= 1;
+      seenIds.add(`${picked.provider}:${picked.externalId}`);
+      try {
+        const saved = await this.downloadAsset(picked);
+        picks.push({ beatIndex: beat.index, asset: this.withProvenance(saved, pickedQuery) });
+      } catch (error) {
+        this.logger.warn(`Skipping stock asset for beat ${beat.index + 1}: ${error.message}`);
+      }
+    }
+    return picks;
+  }
 }
 
-module.exports = { StockBRollService, extractSearchQuery, buildSearchQueries, detectVisualNiche };
+module.exports = { StockBRollService, extractSearchQuery, buildSearchQueries, detectVisualNiche, isBlockedStockItem };

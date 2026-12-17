@@ -11,6 +11,8 @@ const { runFFmpeg, getMediaDuration, checkFFmpeg, ffmpegInstallHint, renderTimeo
 const { MediaGenerationService } = require('./media-generation-service');
 const { StockBRollService } = require('./stock-broll-service');
 const { buildBurnFilter } = require('./kinetic-captions-service');
+const { normalizeForTTS } = require('./tts-text-normalizer');
+const { buildVisualBeats, refineBeatQueries } = require('./visual-beats');
 
 const execFileAsync = promisify(execFile);
 const DEFAULT_OPENAI_IMAGE_MODEL = 'gpt-image-2.6-flare';
@@ -263,9 +265,13 @@ class AIVideoGenerator {
       : null);
   }
 
-  async generateTTSAudio(text, outputPath) {
+  async generateTTSAudio(rawText, outputPath) {
     this.logger.info('Generating TTS audio...');
     this.lastNarrationResult = null;
+    // Spoken form only ("Dec. 16" -> "December sixteenth"); captions keep the script text.
+    const text = /^(0|false|off|no)$/i.test(String(process.env.TTS_NORMALIZE ?? 'true').trim())
+      ? String(rawText || '')
+      : normalizeForTTS(rawText);
     let provider = 'simulation';
     let model = null;
     const preferLocal = String(process.env.TTS_PROVIDER || '').toLowerCase() === 'local';
@@ -398,7 +404,10 @@ class AIVideoGenerator {
     const payload = { model: this.localTtsModel, voice, input, response_format: 'mp3' };
     const speed = Number.parseFloat(process.env.LOCAL_TTS_SPEED);
     const seed = Number.parseInt(process.env.LOCAL_TTS_SEED, 10);
-    if (Number.isFinite(speed)) payload.speed = speed;
+    // Fast narration is hard to follow (especially in Shorts): never exceed TTS_MAX_SPEED.
+    const maxSpeed = Number.parseFloat(process.env.TTS_MAX_SPEED);
+    const cap = Number.isFinite(maxSpeed) && maxSpeed > 0 ? maxSpeed : 1.05;
+    if (Number.isFinite(speed) && speed > 0) payload.speed = Math.min(speed, cap);
     if (Number.isFinite(seed)) payload.seed = seed;
     if (process.env.LOCAL_TTS_LANGUAGE) payload.language = process.env.LOCAL_TTS_LANGUAGE;
     return payload;
@@ -813,11 +822,24 @@ class AIVideoGenerator {
         }
       }
 
+      const beatsEnabled = !/^(0|false|off|no)$/i.test(String(process.env.VISUAL_BEATS ?? 'true'));
+      if (beatsEnabled && options.narrationText && this.stockBRoll?.fetchUniqueForBeats && process.env.STOCK_BROLL_ENABLED !== 'false'
+        && (this.stockBRoll.isAvailableFor?.({ mediaType: 'photo', text: `${options.visualContext || ''} ${options.narrationText}`.slice(0, 4000) }) ?? this.stockBRoll.isAvailable())) {
+        try {
+          const produced = await this.generateBeatVideo(script, audioPath, outputPath, options);
+          if (produced) return produced;
+        } catch (error) {
+          this.logger.warn(`Scene-matched visuals failed (${error.message}); using the standard stock timeline.`);
+        }
+      }
+
       // Optional free stock B-roll video clips (Pexels / Pixabay) when configured
       if (this.stockBRoll?.isAvailable() && process.env.STOCK_BROLL_ENABLED !== 'false') {
+        // Section content, not the hook line: hook text ("...stay till the end")
+        // matched subscribe/end-screen animations and put an outro first.
         const prompts = [
-          script?.hook?.text || script?.title,
-          ...((script?.mainContent?.sections || []).map(section => `${section.title || ''} ${typeof section.content === 'string' ? section.content : ''}`))
+          ...((script?.mainContent?.sections || []).map(section => `${section.title || ''} ${typeof section.content === 'string' ? section.content : ''}`)),
+          script?.title
         ].filter(Boolean);
         const stockClips = await this.stockBRoll.fetchForScenes(prompts, {
           mediaType: 'video',
@@ -901,6 +923,106 @@ class AIVideoGenerator {
         return produced;
       }
     }
+  }
+
+  // Lower-third stat/keyword callout (transparent PNG overlaid on a shot).
+  async renderCalloutOverlay(text, outputPath, width = 1920, height = 1080) {
+    const label = String(text || '').trim().slice(0, 32);
+    if (!label) return null;
+    const fontSize = Math.round(height * 0.058);
+    const boxWidth = Math.min(width * 0.6, Math.round(label.length * fontSize * 0.62 + fontSize * 1.6));
+    const boxHeight = Math.round(fontSize * 1.7);
+    const x = Math.round(width * 0.06);
+    const y = Math.round(height * 0.72);
+    const svg = `<svg width="${width}" height="${height}" xmlns="http://www.w3.org/2000/svg">
+      <rect x="${x}" y="${y}" width="${boxWidth}" height="${boxHeight}" rx="${Math.round(fontSize * 0.25)}" fill="#0b0f1a" fill-opacity="0.78"/>
+      <rect x="${x}" y="${y}" width="${Math.round(fontSize * 0.22)}" height="${boxHeight}" fill="#ffd400"/>
+      <text x="${x + Math.round(fontSize * 0.7)}" y="${y + Math.round(boxHeight * 0.68)}" font-family="Arial, Helvetica, sans-serif" font-weight="800" font-size="${fontSize}" fill="#ffffff">${escapeXml(label)}</text>
+    </svg>`;
+    await sharp(Buffer.from(svg)).png().toFile(outputPath);
+    return outputPath;
+  }
+
+  // Scene-specific visuals: one unique stock shot per ~3–7 s of narration,
+  // matched to what is being said, with stat callouts. Returns null when too
+  // few assets were found so the caller falls back to the older paths.
+  async generateBeatVideo(script, audioPath, outputPath, options = {}) {
+    const total = await this.resolveTimelineSeconds(audioPath, options.estimatedDuration || this.calculateScriptDuration(script));
+    const context = options.visualContext || script?.title || '';
+    let beats = buildVisualBeats(options.narrationText, {
+      totalSeconds: total,
+      context,
+      minSeconds: Number(process.env.VISUAL_MIN_SHOT_SECONDS) || 3,
+      maxSeconds: Number(process.env.VISUAL_MAX_SHOT_SECONDS) || 7
+    });
+    if (beats.length < 2) return null;
+    if (options.aiTextService && !/^(0|false|off|no)$/i.test(String(process.env.VISUAL_QUERY_AI ?? 'true'))) {
+      beats = await refineBeatQueries(beats, options.aiTextService, { topic: context });
+    }
+    this.stockSeenIds = this.stockSeenIds || new Set();
+    const picks = await this.stockBRoll.fetchUniqueForBeats(beats, {
+      orientation: options.orientation || 'landscape',
+      context,
+      seenIds: this.stockSeenIds
+    });
+    if (picks.length < Math.min(3, beats.length)) {
+      this.logger.warn(`Scene-matched visuals found only ${picks.length}/${beats.length} assets; using the standard stock timeline.`);
+      return null;
+    }
+
+    const pickByBeat = new Map(picks.map(pick => [pick.beatIndex, pick.asset]));
+    const segments = [];
+    let carry = 0;
+    const showCallouts = !/^(0|false|off|no)$/i.test(String(process.env.VISUAL_CALLOUTS ?? 'true'));
+    let lastCalloutAt = -Infinity;
+    for (const beat of beats) {
+      const asset = pickByBeat.get(beat.index);
+      if (!asset) {
+        if (segments.length) segments[segments.length - 1].duration += beat.seconds;
+        else carry += beat.seconds;
+        continue;
+      }
+      const callout = showCallouts && beat.callout && beat.seconds >= 2.5 && segments.length - lastCalloutAt >= 2 ? beat.callout : null;
+      if (callout) lastCalloutAt = segments.length;
+      segments.push({
+        type: asset.mediaType === 'video' ? 'video' : 'image',
+        path: asset.localPath,
+        duration: beat.seconds + carry,
+        variant: segments.length,
+        callout,
+        query: asset.query
+      });
+      carry = 0;
+    }
+    const clips = segments.filter(seg => seg.type === 'video').length;
+    this.logger.info(`Scene-matched timeline: ${segments.length} unique shots (${clips} clips, ${segments.length - clips} stills) over ${total.toFixed(1)}s`);
+
+    const visualPath = outputPath.replace(/\.mp4$/i, '_beats_visual.mp4');
+    try {
+      await this.renderMediaTimeline(segments, visualPath, options);
+      await this.addAudioToVideo(visualPath, audioPath, outputPath, { ...options, loopVideo: true });
+    } finally {
+      await fs.unlink(visualPath).catch(() => {});
+    }
+    const assets = picks.map(pick => pick.asset);
+    this.lastStockAssets = assets;
+    this.lastVideoResult = {
+      requestedProvider: 'stock_broll',
+      actualProvider: [...new Set(assets.map(asset => asset.provider))].join('+'),
+      model: 'scene-matched-stock',
+      mode: 'stock_beats',
+      generatedSeconds: 0,
+      stockAssets: assets.map(asset => ({
+        provider: asset.provider, externalId: asset.externalId, sourceUrl: asset.sourceUrl,
+        creator: asset.creator, license: asset.license, localPath: asset.localPath
+      })),
+      tasks: [],
+      scenes: segments.map((seg, index) => ({
+        index, label: `Shot ${index + 1}`, prompt: seg.query, duration: seg.duration,
+        path: seg.path, provider: assets[index]?.provider, model: seg.type === 'video' ? 'stock-video' : 'stock-photo'
+      }))
+    };
+    return outputPath;
   }
 
   async generateHybridVideo(clips, visualAssets, audioPath, outputPath, totalDuration, options = {}) {
@@ -1012,7 +1134,17 @@ class AIVideoGenerator {
           args.push('-stream_loop', '-1', '-i', segment.path);
           filter = `${fill},fps=30,format=yuv420p`;
         }
-        args.push('-vf', filter, '-t', seconds, '-an', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p', '-r', '30', partPath);
+        const calloutPath = segment.callout
+          ? await this.renderCalloutOverlay(segment.callout, path.join(workDir, `callout_${index}.png`), width, height).catch(() => null)
+          : null;
+        if (calloutPath) {
+          args.push('-loop', '1', '-framerate', '30', '-i', calloutPath);
+          const fadeIn = Math.min(0.4, duration / 4).toFixed(2);
+          args.push('-filter_complex', `[0:v]${filter}[base];[1:v]format=rgba,fade=t=in:st=0:d=${fadeIn}:alpha=1[ov];[base][ov]overlay=0:0:shortest=1,format=yuv420p[v]`, '-map', '[v]');
+        } else {
+          args.push('-vf', filter);
+        }
+        args.push('-t', seconds, '-an', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p', '-r', '30', partPath);
         const started = Date.now();
         await runFFmpeg(args, { timeoutMs: options.segmentTimeoutMs || renderTimeoutMs(duration) });
         doneSeconds += duration;
@@ -1245,14 +1377,14 @@ class AIVideoGenerator {
 
   kenBurnsZoompan(frames, width, height, variant = 0) {
     const safeFrames = Math.max(2, Math.round(frames));
-    const mode = variant % 3;
-    if (mode === 0) {
-      return `zoompan=z='min(zoom+0.0006,1.10)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${safeFrames}:s=${width}x${height}:fps=30`;
-    }
-    if (mode === 1) {
-      return `zoompan=z='if(lte(on,1),1.10,max(1.0,zoom-0.0006))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${safeFrames}:s=${width}x${height}:fps=30`;
-    }
-    return `zoompan=z='1.06':x='(iw-iw/zoom)*(on/${safeFrames})':y='ih/2-(ih/zoom/2)':d=${safeFrames}:s=${width}x${height}:fps=30`;
+    const mode = variant % 6;
+    const zp = (z, x, y) => `zoompan=z='${z}':x='${x}':y='${y}':d=${safeFrames}:s=${width}x${height}:fps=30`;
+    if (mode === 0) return zp('min(zoom+0.0006,1.10)', 'iw/2-(iw/zoom/2)', 'ih/2-(ih/zoom/2)');
+    if (mode === 1) return zp('if(lte(on,1),1.10,max(1.0,zoom-0.0006))', 'iw/2-(iw/zoom/2)', 'ih/2-(ih/zoom/2)');
+    if (mode === 2) return zp('1.06', `(iw-iw/zoom)*(on/${safeFrames})`, 'ih/2-(ih/zoom/2)');
+    if (mode === 3) return zp('1.06', `(iw-iw/zoom)*(1-on/${safeFrames})`, 'ih/2-(ih/zoom/2)');
+    if (mode === 4) return zp('min(zoom+0.0008,1.14)', '(iw-iw/zoom)*0.25', '(ih-ih/zoom)*0.25');
+    return zp('1.08', 'iw/2-(iw/zoom/2)', `(ih-ih/zoom)*(on/${safeFrames})`);
   }
 
   buildKenBurnsFilter(inputIndex, frames, width, height, variant = 0) {

@@ -1,5 +1,6 @@
 const { Logger } = require('../utils/logger');
 const { AITextService } = require('../utils/ai-text-service');
+const { analyzeRepetition } = require('../utils/script-quality');
 
 class ScriptWriterAgent {
   constructor(db, credentials) {
@@ -114,9 +115,11 @@ Return only valid JSON with this exact shape:
   "thumbnailText": "2-4 word curiosity text for the thumbnail, NOT the title (e.g. 'TIME STOPS?', 'IT NEVER ENDS')",
   "thumbnailTextAlternates": ["second 2-4 word option", "third 2-4 word option"],
   "hook": "opening hook in one sentence",
+  "introduction": "2-4 spoken sentences of context/background that set up the question WITHOUT repeating the title",
   "sections": [
-    { "title": "section title", "content": ["spoken script bullet"], "duration": 60 }
+    { "title": "section title", "content": ["spoken narration sentence or short paragraph"], "duration": 60 }
   ],
+  "conclusion": { "recap": ["1-3 spoken sentences that land the payoff in fresh words"], "finalThought": "one memorable closing line or open question" },
   "cta": "clear call to action",
   "claims": [
     { "text": "specific factual claim a reviewer must verify", "riskLevel": "standard|high", "sourceUrls": ["exact supplied source URL"] }
@@ -137,19 +140,21 @@ Editorial rationale: ${strategy.planRationale || 'fit the selected topic and aud
 Channel constraints: ${strategy.channelConstraints || 'none beyond the factual-safety rules below'}
 Preferred call to action: ${strategy.callToAction || 'invite the viewer to subscribe'}
 Keywords: ${(strategy.keywords || []).join(', ')}
-Research sources: ${JSON.stringify(strategy.researchSources || [])}
-When Research sources include summary, keyPoints or excerpt text, build the script from those facts (the news story or NASA page the video is about) and explain them in plain language; you may add widely known background science, but never invent new numbers, quotes or events.
+Research sources: ${JSON.stringify(this.compactResearchSources(strategy.researchSources))}
+When Research sources include summary, keyPoints or excerpt text, build the script from those facts (the news story, background references and NASA pages) and explain them in plain language; you may add widely known background science, but never invent new numbers, quotes or events.
+Narrative structure (this is a documentary-style narration, not a news bulletin): 1) curiosity hook, 2) context/background, 3) the how/why explanation of the science or mechanism, 4) surprising or counter-intuitive facts, 5) implications for people/the future, 6) open questions scientists still debate, 7) payoff that answers the hook. Each section must add NEW information. Do not restate the headline or the title: mention the title phrase at most once in the whole narration, never start consecutive sentences the same way, and never repeat a sentence or a fact. Write section content as natural spoken sentences (no bullet fragments, no "In this section", no "Section 1").
 Avoid fabricated statistics, unsupported claims, and fake urgency. List every externally verifiable factual claim in claims. Use only exact URLs from Research sources; use an empty sourceUrls array when the supplied sources do not support a claim.
 Packaging: the title, thumbnailText, hook and the first 15 seconds of the first section must all make the SAME curiosity promise (curiosity-driven but honest, never misleading), and the script must clearly pay that promise off before the end.${this.aiTextService.searchGroundingEnabled ? '\nUse Google Search to check that facts are current as of today; prefer leaving out a claim over stating one you could not verify.' : ''}`;
 
     try {
       const response = await this.aiTextService.generateText(prompt, {
-        maxTokens: 1800,
+        maxTokens: Number(process.env.SCRIPT_MAX_TOKENS) || 4000,
         temperature: 0.7,
         grounding: true
       });
       const groundingSources = this.aiTextService.lastGrounding?.sources || [];
-      const parsed = this.parseAIJsonResponse(response);
+      let parsed = this.parseAIJsonResponse(response);
+      parsed = await this.fixRepetitiveScript(parsed, prompt);
       const sections = this.normalizeAISections(parsed.sections, strategy);
 
       if (!parsed.title || !parsed.hook || sections.length === 0) {
@@ -166,12 +171,12 @@ Packaging: the title, thumbnailText, hook and the first 15 seconds of the first 
         title: String(parsed.title).slice(0, 100),
         ...(thumbnailTexts.length ? { thumbnailText: thumbnailTexts[0], thumbnailTexts } : {}),
         hook: this.normalizeAIHook(parsed.hook),
-        introduction: await this.generateIntroduction(strategy),
+        introduction: this.normalizeAIIntroduction(parsed.introduction) || await this.generateIntroduction(strategy),
         mainContent: {
           sections,
           totalDuration: this.calculateSectionsDuration(sections)
         },
-        conclusion: await this.generateConclusion(strategy),
+        conclusion: this.normalizeAIConclusion(parsed.conclusion) || await this.generateConclusion(strategy),
         callToAction: this.normalizeAICTA(parsed.cta, strategy),
         duration: this.estimateDuration({ sections }),
         tone: template.tone,
@@ -278,6 +283,78 @@ Packaging: the title, thumbnailText, hook and the first 15 seconds of the first 
       duration: '15 seconds'
     };
   }
+
+  // Keeps the prompt within small-model context windows: trimmed text per source.
+  compactResearchSources(sources = []) {
+    return (Array.isArray(sources) ? sources : []).slice(0, 8).map(source => ({
+      title: source.title,
+      url: source.url,
+      publisher: source.publisher,
+      publishedAt: source.publishedAt,
+      ...(source.summary ? { summary: String(source.summary).slice(0, 600) } : {}),
+      ...(Array.isArray(source.keyPoints) && source.keyPoints.length ? { keyPoints: source.keyPoints.slice(0, 6) } : {}),
+      ...(source.excerpt ? { excerpt: String(source.excerpt).slice(0, 1500) } : {})
+    }));
+  }
+
+  normalizeAIIntroduction(intro) {
+    const text = typeof intro === 'string' ? intro : (intro && typeof intro === 'object' ? [intro.text, intro.topicIntro, intro.context].filter(Boolean).join(' ') : '');
+    const clean = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!clean) return null;
+    return { greeting: '', topicIntro: clean, valueProposition: '', credibility: '', duration: '0:05-0:30', source: 'ai' };
+  }
+
+  normalizeAIConclusion(conclusion) {
+    if (!conclusion) return null;
+    const recap = (typeof conclusion === 'string' ? [conclusion] : Array.isArray(conclusion.recap) ? conclusion.recap : [conclusion.recap])
+      .map(line => String(line || '').trim())
+      .filter(Boolean);
+    const finalThought = typeof conclusion === 'object' ? String(conclusion.finalThought || '').trim() : '';
+    if (!recap.length && !finalThought) return null;
+    return { type: 'conclusion', title: 'Wrapping Up', recap, finalThought, duration: '30 seconds', source: 'ai' };
+  }
+
+  spokenText(parsed = {}) {
+    const intro = typeof parsed.introduction === 'string' ? parsed.introduction : '';
+    const sections = (Array.isArray(parsed.sections) ? parsed.sections : [])
+      .map(section => (Array.isArray(section?.content) ? section.content : [section?.content]).filter(Boolean).join(' '));
+    const conclusion = parsed.conclusion && typeof parsed.conclusion === 'object'
+      ? [...(Array.isArray(parsed.conclusion.recap) ? parsed.conclusion.recap : []), parsed.conclusion.finalThought]
+      : [parsed.conclusion];
+    const hook = typeof parsed.hook === 'object' ? parsed.hook?.text : parsed.hook;
+    return [hook, intro, ...sections, ...conclusion].filter(item => typeof item === 'string' && item.trim()).join('\n');
+  }
+
+  // One AI rewrite when the narration repeats the title, sentences or phrasing.
+  async fixRepetitiveScript(parsed, originalPrompt) {
+    if (/^(0|false|off|no)$/i.test(String(process.env.SCRIPT_REPETITION_CHECK ?? 'true'))) return parsed;
+    const report = analyzeRepetition(this.spokenText(parsed), parsed?.title);
+    if (!report.repetitive) return parsed;
+    this.logger.warn(`Script is repetitive; asking for one rewrite: ${report.issues.join(' ')}`);
+    try {
+      const rewritePrompt = `${originalPrompt}
+
+Your previous draft was rejected for being repetitive and robotic:
+${report.issues.map(issue => `- ${issue}`).join('\n')}
+
+Previous draft:
+${JSON.stringify(parsed)}
+
+Rewrite it into the same JSON shape. Keep the facts and sources, but every sentence must say something new, the title phrase may appear at most once, and the narration should flow like a documentary.`;
+      const rewritten = this.parseAIJsonResponse(await this.aiTextService.generateText(rewritePrompt, {
+        maxTokens: Number(process.env.SCRIPT_MAX_TOKENS) || 4000,
+        temperature: 0.8
+      }));
+      if (!rewritten?.title || !Array.isArray(rewritten.sections) || !rewritten.sections.length) return parsed;
+      const after = analyzeRepetition(this.spokenText(rewritten), rewritten.title);
+      if (after.issues.length > report.issues.length) return parsed;
+      return rewritten;
+    } catch (error) {
+      this.logger.warn(`Repetition rewrite failed; keeping first draft: ${error.message}`);
+      return parsed;
+    }
+  }
+
   async generateTitle(strategy) {
     const templates = [
       `${strategy.angle}`,
@@ -664,19 +741,14 @@ Packaging: the title, thumbnailText, hook and the first 15 seconds of the first 
     };
   }
 
-  async generateConclusion(strategy) {
+  async generateConclusion(_strategy) {
     return {
       type: 'conclusion',
       title: 'Wrapping Up',
       recap: [
-        `So that's everything you need to know about ${strategy.topic}.`,
-        'We covered the key points:',
-        '- The fundamentals and why they matter',
-        '- Practical steps to get started',
-        '- Real-world applications and examples',
-        '- Tips for long-term success'
+        'Put together, those pieces explain why this matters and what to watch for next.'
       ],
-      finalThought: `Remember, ${strategy.topic} is a journey, not a destination. Keep learning and improving!`,
+      finalThought: 'The most interesting questions here are still open, and that is exactly what makes it worth following.',
       duration: '30 seconds'
     };
   }

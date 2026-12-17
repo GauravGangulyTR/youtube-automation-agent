@@ -795,6 +795,26 @@ npm run cleanup -- --apply    # deletes it
 # STOCK_CACHE_MAX_DAYS=30
 ```
 
+### Video quality: narration, visuals, research and Shorts captions
+
+After `git pull` and `npm ci`, restart the agent. Then generate a new video; old videos are not re-rendered automatically.
+
+- **End screen only at the end.** The "Thanks for watching / Subscribe" slide is only added as the last slide. Stock footage tagged subscribe, end screen, like-button and similar is never picked.
+- **Narration reads naturally.** Before text goes to Chatterbox, it is rewritten for speech. For example, "Dec. 16, 2026" becomes "December sixteenth, twenty twenty-six", "7.66 km/s" becomes "seven point six six kilometers per second", and "ISS" becomes "International Space Station". Symbols such as %, ±, °C and & are spoken too. Captions keep the normal written form. Narration never reads "Section 1:" headings. Speed is capped at 1.05x (`TTS_MAX_SPEED`).
+- **Visuals follow the script.** The narration is split into 3–7 second beats. Each beat gets its own search terms from what is being said at that moment. Gemini or Ollama improves those terms in one call.
+  - The app searches Pixabay, Pexels and NASA together. It never uses the same clip or photo twice in one video.
+  - It mixes clips (`VISUAL_CLIP_RATIO`) with stills that use six different Ken Burns moves.
+  - Numbers in the narration, such as "4.24 light-years", appear as a lower-third callout.
+  - Longer videos automatically use more assets (up to `VISUAL_MAX_ASSETS`).
+- **Deeper research.** For every topic, including news items, the app adds up to `DEEP_RESEARCH_MAX_SOURCES` background sources:
+  - Wikipedia summaries;
+  - web results, ranked so NASA, ESA, journals and science outlets come first.
+
+  Together with the news article and NASA pages, these sources are read and given to the script writer. The script follows a documentary arc: hook → context → how/why → surprising facts → implications → open questions → payoff. If a draft repeats the title or its own sentences, it is rewritten once. All sources are listed under "Sources & further reading" in the description.
+- **Shorts captions.** Caption timing is measured from the Short's actual audio, so captions keep pace with the voice and stay blank during pauses. Each caption shows at most two lines of about 18 characters. The font shrinks when a long word needs it. Captions sit in the lower-middle of the frame, above YouTube's buttons and title area.
+
+New optional settings (defaults are already good): `TTS_NORMALIZE`, `TTS_MAX_SPEED`, `VISUAL_BEATS`, `VISUAL_MIN_SHOT_SECONDS`, `VISUAL_MAX_SHOT_SECONDS`, `VISUAL_MAX_ASSETS`, `VISUAL_CLIP_RATIO`, `VISUAL_QUERY_AI`, `VISUAL_CALLOUTS`, `DEEP_RESEARCH`, `DEEP_RESEARCH_MAX_SOURCES`, `SCRIPT_MAX_TOKENS`, `SCRIPT_REPETITION_CHECK`, `SHORTS_CAPTION_MAX_CHARS`, `SHORTS_CAPTION_ALIGN`. See `.env.example`.
+
 ## 20. Troubleshooting
 
 | Problem | Fix |
@@ -811,6 +831,11 @@ npm run cleanup -- --apply    # deletes it
 | Missing `sqlite3` binding after updating Node | `npm rebuild sqlite3`. |
 | Dashboard won't open | Check the agent window for errors; make sure nothing else uses port 3456. |
 | YouTube sign-in `Error 403: access_denied` | Add your channel's Google account as a test user (section 14). |
+| "Thanks for watching / Subscribe" animation at the start | Update (`git pull`); end-screen stock footage is now blocked and the hook is no longer used as a search query. |
+| Voice reads "Dec." and stops, or says symbols oddly | Update; keep `TTS_NORMALIZE=true`. Check the `_narration.txt` text if a word is still read wrong. |
+| Same clips again and again / visuals don't match | Update; keep `VISUAL_BEATS=true`. Add both `PIXABAY_API_KEY` and `PEXELS_API_KEY` for a bigger pool. |
+| Script repeats the headline | Update; keep `DEEP_RESEARCH=true` and `SCRIPT_REPETITION_CHECK=true`. Look for "Deep research found…" in the log. |
+| Shorts voice too fast / captions off-screen or late | Update; remove any `LOCAL_TTS_SPEED` above 1.05, keep `SHORTS_CAPTION_ALIGN=true`, and lower `SHORTS_CAPTION_MAX_CHARS` to 16 if lines still feel wide. |
 
 ## 21. Rules and good practice
 

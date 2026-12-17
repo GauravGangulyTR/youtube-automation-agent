@@ -95,6 +95,63 @@ function buildSentenceTimeline(bundle = {}, totalDuration = 0) {
   return sentences;
 }
 
+// Parses FFmpeg silencedetect output into speech intervals within [0, duration].
+function speechIntervalsFromSilence(stderr = '', duration = 0) {
+  const silences = [];
+  let openStart = null;
+  for (const line of String(stderr).split(/\r?\n/)) {
+    const start = line.match(/silence_start:\s*(-?[\d.]+)/);
+    const end = line.match(/silence_end:\s*(-?[\d.]+)/);
+    if (start) openStart = Math.max(0, Number(start[1]));
+    if (end) {
+      silences.push({ start: openStart ?? 0, end: Number(end[1]) });
+      openStart = null;
+    }
+  }
+  if (openStart !== null) silences.push({ start: openStart, end: duration });
+  const speech = [];
+  let cursor = 0;
+  for (const silence of silences.sort((a, b) => a.start - b.start)) {
+    if (silence.start - cursor > 0.05) speech.push({ start: cursor, end: Math.min(duration, silence.start) });
+    cursor = Math.max(cursor, silence.end);
+  }
+  if (duration - cursor > 0.05) speech.push({ start: cursor, end: duration });
+  return speech.filter(item => item.end > item.start);
+}
+
+// Spreads the window's words over the measured speech (skipping pauses) so
+// burned captions follow the real narration instead of an estimate.
+// Returns contiguous scenes; silent gaps become empty-text scenes.
+function alignTextToSpeech(texts = [], speech = [], duration = 0) {
+  const totalSpeech = speech.reduce((sum, item) => sum + (item.end - item.start), 0);
+  const words = texts.reduce((sum, text) => sum + Math.max(1, wordCount(text)), 0);
+  if (!texts.length || totalSpeech < 0.5 || !words) return null;
+  const toRealTime = speechSeconds => {
+    let remaining = speechSeconds;
+    for (const item of speech) {
+      const length = item.end - item.start;
+      if (remaining <= length + 1e-6) return item.start + remaining;
+      remaining -= length;
+    }
+    return speech[speech.length - 1].end;
+  };
+  const scenes = [];
+  let cursor = 0;
+  let spokenWords = 0;
+  for (const text of texts) {
+    const startSpeech = totalSpeech * spokenWords / words;
+    spokenWords += Math.max(1, wordCount(text));
+    const endSpeech = totalSpeech * spokenWords / words;
+    const start = toRealTime(startSpeech + 1e-4);
+    const end = toRealTime(endSpeech);
+    if (start - cursor > 0.15) scenes.push({ scriptText: '', duration: start - cursor });
+    scenes.push({ scriptText: text, duration: Math.max(0.3, end - Math.max(cursor, start)) });
+    cursor = Math.max(cursor, end);
+  }
+  if (duration - cursor > 0.05) scenes.push({ scriptText: '', duration: duration - cursor });
+  return scenes;
+}
+
 // Picks non-overlapping 30–55 s windows that open on the most curious lines
 // and stop at a sentence boundary before the payoff (cliffhanger cut).
 function selectCliffhangerWindows(sentences = [], count = 3, options = {}) {
@@ -368,6 +425,24 @@ class ShortsRepurposingService {
     return this.db.updateShortClip(clipId, changes);
   }
 
+  // Measures pauses in the Short's own audio window (FFmpeg silencedetect) and
+  // times captions to the actual speech; null = fall back to estimated timing.
+  async alignedCaptionScenes(sourceVideo, clip, texts) {
+    if (!texts.length || /^(0|false|off|no)$/i.test(String(process.env.SHORTS_CAPTION_ALIGN ?? 'true'))) return null;
+    try {
+      const result = await this.runFFmpeg([
+        '-hide_banner', '-ss', String(clip.startSeconds), '-t', String(clip.duration), '-i', sourceVideo,
+        '-vn', '-af', 'silencedetect=noise=-35dB:d=0.25', '-f', 'null', '-'
+      ], { timeoutMs: 60000 + clip.duration * 2000 });
+      const stderr = result?.stderr || '';
+      if (!/silencedetect|size=|time=/i.test(stderr)) return null;
+      return alignTextToSpeech(texts, speechIntervalsFromSilence(stderr, clip.duration), clip.duration);
+    } catch (error) {
+      this.logger?.warn?.(`Short caption alignment skipped: ${error.message}`);
+      return null;
+    }
+  }
+
   async render(productionId, clipId) {
     const bundle = await this.requireSource(productionId);
     const clip = await this.requireClip(productionId, clipId);
@@ -385,11 +460,12 @@ class ShortsRepurposingService {
       const windowEnd = clip.startSeconds + clip.duration;
       const sentences = buildSentenceTimeline(bundle, await this.sourceDuration(bundle))
         .filter(item => item.start + item.duration > clip.startSeconds + 0.05 && item.start < windowEnd - 0.05);
+      const aligned = await this.alignedCaptionScenes(sourceVideo, clip, sentences.map(item => item.text));
       sourceScenes = [
-        ...sentences.map(item => ({
+        ...(aligned || sentences.map(item => ({
           scriptText: item.text,
           duration: Math.max(0.3, Math.min(windowEnd, item.start + item.duration) - Math.max(clip.startSeconds, item.start))
-        })),
+        }))),
         { scriptText: TEASER_TEXT, duration: teaserSeconds }
       ];
     } else {
@@ -593,4 +669,4 @@ class ShortsRepurposingService {
   }
 }
 
-module.exports = { ShortsRepurposingService, LAYOUTS, buildSentenceTimeline, selectCliffhangerWindows, hookScore, shortTitle, linkParentInDescription };
+module.exports = { ShortsRepurposingService, LAYOUTS, buildSentenceTimeline, selectCliffhangerWindows, hookScore, shortTitle, linkParentInDescription, speechIntervalsFromSilence, alignTextToSpeech };

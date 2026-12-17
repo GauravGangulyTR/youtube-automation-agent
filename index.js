@@ -60,6 +60,7 @@ const { ShortsRepurposingService } = require('./utils/shorts-repurposing-service
 const { AutopilotService } = require('./utils/autopilot-service');
 const { CleanupService, enabledFlag: cleanupEnabledFlag } = require('./utils/cleanup-service');
 const { nasaLinksEnabled, nasaReferencesFor, enrichResearchSources, appendSourcesSection } = require('./utils/source-references');
+const { discoverRelatedSources } = require('./utils/deep-research');
 const { AudienceEngagementService } = require('./utils/audience-engagement-service');
 const { GrowthExperimentService } = require('./utils/growth-experiment-service');
 const { AITextService } = require('./utils/ai-text-service');
@@ -2045,10 +2046,18 @@ class YouTubeAutomationAgent {
         if (!known.has(ref.url)) sources.push(ref);
       }
     }
+    // Deep research: background sources beyond the headline (Wikipedia + web search).
+    const related = await discoverRelatedSources(strategy.topic, {
+      knownUrls: sources.map(source => source.url),
+      logger: this.logger
+    }).catch(() => []);
+    sources.push(...related);
+    if (related.length) this.logger.info(`Deep research found ${related.length} related source(s) for "${strategy.topic}"`);
     if (!/^(0|false|off|no)$/i.test(String(process.env.SOURCE_INGEST_ENABLED ?? 'true'))) {
       strategy.researchSources = await enrichResearchSources(sources, {
         ingest: url => this.sourceIngest.ingestUrl(url),
-        maxFetch: 2,
+        maxFetch: 4,
+        excerptChars: 1800,
         logger: this.logger
       });
     } else {

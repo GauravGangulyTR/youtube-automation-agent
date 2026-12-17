@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Video quality pass: the outro/"subscribe" stock animations no longer appear at the start (hook text is no longer a stock query and end-screen footage is blocklisted); a pre-TTS normalizer expands dates, numbers, units, symbols and abbreviations (`TTS_NORMALIZE`); local TTS speed is capped (`TTS_MAX_SPEED`, default 1.05); narration no longer reads "Section N" headings or template recap bullets
+- Scene-matched visuals: one unique stock clip/photo per 3–7 s spoken beat chosen from the narration across Pixabay, Pexels and NASA, no reuse within a video, varied Ken Burns moves and stat lower-thirds (`VISUAL_BEATS`, `VISUAL_MIN_SHOT_SECONDS`, `VISUAL_MAX_SHOT_SECONDS`, `VISUAL_MAX_ASSETS`, `VISUAL_CLIP_RATIO`, `VISUAL_QUERY_AI`, `VISUAL_CALLOUTS`)
+- Deep research: every topic gets Wikipedia and web-search background sources, read through SSRF-safe ingest and cited in the description (`DEEP_RESEARCH`, `DEEP_RESEARCH_MAX_SOURCES`); scripts follow a documentary narrative, use AI-written intro/conclusion, mention the title at most once, and are rewritten once if repetitive (`SCRIPT_REPETITION_CHECK`, `SCRIPT_MAX_TOKENS`)
+- Shorts captions are timed from the Short's real audio and wrapped to at most two lines that fit the 1080×1920 frame above YouTube's UI (`SHORTS_CAPTION_MAX_CHARS`, `SHORTS_CAPTION_ALIGN`)
 - Added a **News & updates** view and `GET /api/news`: dated topic candidates from public AI/tech/science RSS/Atom feeds (`NEWS_FEEDS`, `NEWS_FEEDS_ENABLED`, `NEWS_MAX_AGE_DAYS`, `NEWS_CACHE_MINUTES`), scored for freshness and cross-publisher coverage, deduplicated against content history, SSRF-checked, and fed into the Opportunity Radar (`news` source) and autonomous planning with source URLs
 - Text generation retries HTTP 429 rate limits with exponential backoff that honours the server's retry delay (`AI_RATE_LIMIT_MAX_RETRIES`, `AI_RATE_LIMIT_BASE_MS`); exhausted daily quotas fail fast
 - Optional Gemini Google Search grounding for planning and scripts (`GEMINI_SEARCH_GROUNDING`, billing-enabled keys only) with automatic fallback; grounded URLs are kept in `metadata.groundingSources`

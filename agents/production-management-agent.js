@@ -192,68 +192,50 @@ class ProductionManagementAgent {
     };
   }
 
+  // Spoken narration only: section titles ("Section 2: ...") and template
+  // headings sounded robotic when read aloud, so only the prose is voiced.
   formatScriptForTTS(script) {
-    let ttsText = '';
-    
-    // Add hook
-    if (script.hook) {
-      ttsText += `${script.hook.text}\n\n`;
-    }
-    
-    // Add introduction
+    const lines = [];
+    const add = value => {
+      const text = typeof value === 'string' ? value.trim() : '';
+      if (text && !text.startsWith('[')) lines.push(text.replace(/^[-•]\s+/, ''));
+    };
+    const blank = () => { if (lines.length && lines[lines.length - 1] !== '') lines.push(''); };
+
+    add(script.hook?.text);
+    blank();
     if (script.introduction) {
-      ttsText += `${script.introduction.greeting}\n`;
-      ttsText += `${script.introduction.topicIntro}\n`;
-      ttsText += `${script.introduction.valueProposition}\n`;
-      ttsText += `${script.introduction.credibility}\n\n`;
+      add(script.introduction.greeting);
+      add(script.introduction.topicIntro);
+      add(script.introduction.valueProposition);
+      add(script.introduction.credibility);
+      blank();
     }
-    
-    // Add main content
-    if (script.mainContent && script.mainContent.sections) {
-      script.mainContent.sections.forEach((section, index) => {
-        ttsText += `Section ${index + 1}: ${section.title}\n`;
-        
-        if (Array.isArray(section.content)) {
-          section.content.forEach(line => {
-            if (typeof line === 'string' && !line.startsWith('[')) {
-              ttsText += `${line}\n`;
-            }
-          });
-        } else if (section.steps) {
-          section.steps.forEach(step => {
-            ttsText += `${step.title}. ${step.description}\n`;
-            ttsText += `${step.tip}\n`;
-          });
-        } else if (section.items) {
-          section.items.forEach(item => {
-            ttsText += `Number ${item.number}: ${item.title}. ${item.description}\n`;
-          });
-        } else if (typeof section.content === 'string') {
-          ttsText += `${section.content}\n`;
-        }
-        
-        ttsText += '\n';
-      });
+    for (const section of script.mainContent?.sections || []) {
+      if (Array.isArray(section.content)) {
+        section.content.forEach(add);
+      } else if (section.steps) {
+        section.steps.forEach(step => { add(`${step.title}. ${step.description}`); add(step.tip); });
+      } else if (section.items) {
+        section.items.forEach(item => add(`Number ${item.number}: ${item.title}. ${item.description}`));
+      } else {
+        add(section.content);
+      }
+      blank();
     }
-    
-    // Add conclusion
     if (script.conclusion) {
-      script.conclusion.recap.forEach(line => {
-        if (typeof line === 'string') {
-          ttsText += `${line}\n`;
-        }
-      });
-      ttsText += `\n${script.conclusion.finalThought}\n\n`;
+      (Array.isArray(script.conclusion.recap) ? script.conclusion.recap : [script.conclusion.recap])
+        .filter(line => typeof line === 'string' && !/:\s*$/.test(line.trim()))
+        .forEach(add);
+      add(script.conclusion.finalThought);
+      blank();
     }
-    
-    // Add CTA
     if (script.callToAction) {
-      ttsText += `${script.callToAction.subscribe}\n`;
-      ttsText += `${script.callToAction.like}\n`;
-      ttsText += `${script.callToAction.comment}\n`;
+      add(script.callToAction.subscribe);
+      add(script.callToAction.like);
+      add(script.callToAction.comment);
     }
-    
-    return ttsText;
+    return `${lines.join('\n').replace(/\n{3,}/g, '\n\n').trim()}\n`;
   }
 
   // Topic + channel niche, used to keep stock searches on-topic (a space video
@@ -679,6 +661,20 @@ class ProductionManagementAgent {
     return srt;
   }
 
+  // Lazily created text model used once per video to turn narration beats into
+  // concrete stock-search keywords. Missing/unavailable = keyword fallback.
+  getVisualQueryTextService() {
+    if (this.visualQueryTextService !== undefined) return this.visualQueryTextService;
+    try {
+      const { AITextService } = require('../utils/ai-text-service');
+      const service = new AITextService(this.credentials?.credentials || this.credentials || {});
+      this.visualQueryTextService = service.isAvailable() ? service : null;
+    } catch (_error) {
+      this.visualQueryTextService = null;
+    }
+    return this.visualQueryTextService;
+  }
+
   async assembleVideo(productionData) {
     this.logger.info('Assembling final AI-generated video...');
     
@@ -691,6 +687,7 @@ class ProductionManagementAgent {
       }
 
       // Use AI Video Generator to create the final video
+      const narrationText = await fs.readFile(productionData.assets.script?.ttsPath || '', 'utf8').catch(() => '');
       const producedPath = await this.aiVideoGenerator.generateVideo(
         productionData.script,
         productionData.assets.video.visualAssets || [],
@@ -703,7 +700,9 @@ class ProductionManagementAgent {
           visualContext: productionData.visualContext || productionData.script?.title,
           captionsPath: productionData.assets.captions?.path || null,
           format: productionData.format || productionData.script?.format || productionData.strategy?.format || null,
-          orientation: productionData.orientation || null
+          orientation: productionData.orientation || null,
+          narrationText,
+          aiTextService: this.getVisualQueryTextService()
         }
       );
 
