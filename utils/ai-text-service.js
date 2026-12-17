@@ -1,5 +1,6 @@
 const OpenAI = require('openai');
 const { Logger } = require('./logger');
+const { describeNetworkError, isNetworkError } = require('./network');
 
 const GEMINI_MODELS = [
   'gemini-4-hydrogen',
@@ -36,6 +37,7 @@ function isTransientError(error) {
   if ([500, 502, 503, 504].includes(status)) return true;
   const code = String(error.code || error.cause?.code || '');
   if (/^(ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|EPIPE|UND_ERR_\w+|AI_REQUEST_TIMEOUT)$/.test(code)) return true;
+  if (isNetworkError(error)) return true;
   const message = `${error.message || ''} ${error.cause?.message || ''}`;
   return /\bUNAVAILABLE\b|high demand|overloaded|try again later|fetch failed|socket hang up|network error|timed? ?out|INTERNAL|Bad Gateway|Service Unavailable|Gateway Timeout/i.test(message);
 }
@@ -214,7 +216,7 @@ class AITextService {
         if (!isRateLimitError(error) && isTransientError(error) && transientAttempts < transientRetries) {
           const delay = Math.min(transientBaseMs * 2 ** transientAttempts, RATE_LIMIT_MAX_DELAY_MS);
           transientAttempts++;
-          this.logger.warn(`${this.providerName || 'AI provider'} temporarily unavailable (${String(error.message || error).slice(0, 120)}); retry ${transientAttempts}/${transientRetries} in ${Math.round(delay / 1000)}s`);
+          this.logger.warn(`${this.providerName || 'AI provider'} temporarily unavailable (${describeNetworkError(error).slice(0, 160)}); retry ${transientAttempts}/${transientRetries} in ${Math.round(delay / 1000)}s`);
           await this.sleep(delay);
           continue;
         }
@@ -346,17 +348,26 @@ class AITextService {
   }
 
   async generateText(prompt, options = {}) {
+    this.lastSource = null;
     try {
-      return await this._generatePrimary(prompt, options);
+      const text = await this._generatePrimary(prompt, options);
+      if (!this.lastSource) {
+        this.lastSource = { provider: this.providerName, model: options.model || this.model, local: this.isLocalProvider };
+      }
+      this.lastError = null;
+      return text;
     } catch (error) {
+      this.lastError = { message: describeNetworkError(error), network: isNetworkError(error), at: new Date().toISOString() };
       if (options.noLocalFallback || this.isLocalProvider || !isFallbackWorthy(error)) throw error;
       const local = await this._resolveLocalFallback();
       if (!local) throw error;
-      this.logger.warn(`${this.providerName} failed (${String(error.message || error).slice(0, 120)}); falling back to local Ollama model ${local.model}`);
+      this.logger.warn(`${this.providerName} failed (${describeNetworkError(error).slice(0, 160)}); falling back to local Ollama model ${local.model}`);
       try {
-        return await this._generateLocal(local, prompt, options);
+        const text = await this._generateLocal(local, prompt, options);
+        this.lastError = null;
+        return text;
       } catch (localError) {
-        this.logger.warn(`Local Ollama fallback failed: ${localError.message}`);
+        this.logger.warn(`Local Ollama fallback failed: ${describeNetworkError(localError)}`);
         throw error;
       }
     }
@@ -364,6 +375,15 @@ class AITextService {
 
   get isLocalProvider() {
     return /Ollama|Local/i.test(this.providerName || '');
+  }
+
+  // Short hint for the dashboard when every AI writer failed.
+  localFallbackHint() {
+    if (/^(off|none|false|0)$/i.test(String(process.env.OLLAMA_FALLBACK_MODEL || 'auto').trim())) {
+      return 'enable the local writer (OLLAMA_FALLBACK_MODEL=auto) and start Ollama';
+    }
+    const cached = this._localFallback?.value;
+    return cached ? `check Ollama (${cached.model}) is still running` : 'start Ollama (ollama serve; ollama pull qwen3:8b)';
   }
 
   // Last-resort fallback to the user's own Ollama install (free, offline).
@@ -411,7 +431,22 @@ class AITextService {
     const content = response?.choices?.[0]?.message?.content;
     const text = typeof content === 'string' ? content.replace(/<think>[\s\S]*?<\/think>/gi, '').trim() : '';
     if (!text) throw new Error(`Ollama model ${local.model} returned an empty response`);
+    this.lastSource = { provider: 'Ollama (local)', model: local.model, local: true };
     return text;
+  }
+
+  // Direct call to the local Ollama fallback (used for chunked script writing
+  // when the cloud model failed). Returns null when no local model is running.
+  async generateLocalText(prompt, options = {}) {
+    if (this.isLocalProvider && this.client) return this.generateText(prompt, { ...options, noLocalFallback: true });
+    const local = await this._resolveLocalFallback();
+    if (!local) return null;
+    return this._generateLocal(local, prompt, options);
+  }
+
+  async hasLocalWriter() {
+    if (this.isLocalProvider && this.client) return true;
+    return Boolean(await this._resolveLocalFallback());
   }
 
   async _generatePrimary(prompt, options = {}) {
@@ -432,7 +467,7 @@ class AITextService {
         if (!isFallbackWorthy(error)) throw error;
         let lastError = error;
         for (const fallback of this.geminiFallbackModels.filter(item => item !== model)) {
-          this.logger.warn(`Gemini ${usedModel} unavailable (${String(lastError.message || lastError).slice(0, 120)}); trying fallback model ${fallback}`);
+          this.logger.warn(`Gemini ${usedModel} unavailable (${describeNetworkError(lastError).slice(0, 160)}); trying fallback model ${fallback}`);
           const fallbackConfig = { maxOutputTokens: maxTokens };
           if (!/^gemini-(?:3\.(?:[5-9]|\d{2,})|[4-9]|\d{2,})[.-]/.test(fallback)) fallbackConfig.temperature = temperature;
           usedModel = fallback;
@@ -464,6 +499,7 @@ class AITextService {
       if (!this._hasText(text)) {
         throw new Error(this._geminiEmptyResponseMessage(response));
       }
+      this.lastSource = { provider: 'Google Gemini', model: usedModel, local: false };
       return text;
     }
 

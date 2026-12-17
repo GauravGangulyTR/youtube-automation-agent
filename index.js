@@ -1,4 +1,5 @@
 require('dotenv').config();
+require('./utils/network').configureNetwork(process.env, console);
 
 const express = require('express');
 const path = require('path');
@@ -20,7 +21,9 @@ const { ActivationMetrics } = require('./utils/activation-metrics');
 const { AnonymousTelemetry } = require('./utils/anonymous-telemetry');
 const { ProductionReadinessService } = require('./utils/production-readiness-service');
 const { GenerationRecoveryService, GENERATION_STAGES } = require('./utils/generation-recovery-service');
-const AUTOMATED_SOURCES = new Set(['scheduler', 'autonomous_operator', 'autopilot']);
+// Template scripts are filler ("this section covers ..."); only for testing.
+const templateScriptsAllowed = () => ['ALLOW_TEMPLATE_SCRIPTS', 'AUTOMATION_ALLOW_TEMPLATE_CONTENT']
+  .some(name => String(process.env[name] || '').toLowerCase() === 'true');
 
 const VIDEO_DEFAULT_CHOICES = {
   style: ['explainer', 'tutorial', 'list', 'review', 'story'],
@@ -749,6 +752,14 @@ class YouTubeAutomationAgent {
     this.app.get('/api/readiness', async (_req, res) => {
       if (!this.readiness) return res.status(503).json({ error: 'Readiness service is not initialized' });
       return res.json(await this.readiness.getSummary());
+    });
+
+    this.app.get('/api/network/doctor', async (_req, res) => {
+      try {
+        return res.json(await require('./utils/network').runNetworkDoctor());
+      } catch (error) {
+        return res.status(500).json({ error: error.message });
+      }
     });
 
     this.app.post('/api/readiness/run', protect, async (req, res) => {
@@ -2110,18 +2121,26 @@ class YouTubeAutomationAgent {
       25,
       async () => {
         const generated = await this.agents.scriptWriter.generateScript(strategy);
-        // Unattended runs should not burn a slot on generic template content when
-        // the AI provider is only temporarily down (503 / network). Defer instead;
-        // throwing inside the stage keeps it un-checkpointed so Resume retries AI.
-        if (
-          AUTOMATED_SOURCES.has(options.source) &&
-          generated?.metadata?.generationSource === 'template' &&
-          this.agents.scriptWriter.aiTextService?.isAvailable?.() &&
-          process.env.AUTOMATION_ALLOW_TEMPLATE_CONTENT !== 'true'
-        ) {
-          const error = new Error('AI provider unavailable; automated video deferred instead of publishing template content. Resume this job later.');
-          error.code = 'AI_UNAVAILABLE_DEFERRED';
-          throw error;
+        // Never render template filler ("this section covers ...") or thin AI
+        // scripts. Throwing inside the stage keeps it un-checkpointed, so the job
+        // stays resumable and Resume retries the AI writer.
+        if (!templateScriptsAllowed()) {
+          if (generated?.metadata?.generationSource === 'template') {
+            const service = this.agents.scriptWriter.aiTextService;
+            const local = service?.localFallbackHint?.() || 'start Ollama (ollama serve) with qwen3:8b';
+            const networkDown = service?.lastError?.network;
+            const error = new Error(networkDown
+              ? `Network unreachable — job paused at the script stage (${service.lastError.message}). Run "npm run doctor:network", then Resume. No video was rendered from a template script.`
+              : `AI writer unavailable — Resume later or ${local}.${service?.lastError?.message ? ` Last error: ${service.lastError.message}.` : ''} No video was rendered from a template script.`);
+            error.code = networkDown ? 'NETWORK_UNAVAILABLE' : 'AI_WRITER_UNAVAILABLE';
+            throw error;
+          }
+          const substance = generated?.metadata?.substance;
+          if (substance && substance.passed === false) {
+            const error = new Error(`Script failed the substance check (${substance.score}/100): ${substance.issues.join(' ')} Resume to retry the AI writer.`);
+            error.code = 'SCRIPT_TOO_THIN';
+            throw error;
+          }
         }
         return generated;
       }

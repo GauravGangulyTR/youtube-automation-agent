@@ -85,6 +85,7 @@ class SystemTest {
       { name: 'Free Stock Video Pipeline (SAR, NASA, FFmpeg Slideshow, Thumbnail)', test: () => this.testFreeStockVideoPipeline() },
       { name: 'Render Hang Fix, Timeout & Audio Mux', test: () => this.testRenderHangFixAndAudioMux() },
       { name: 'Narration Normalizer, Scene Visuals, Deep Research & Shorts Captions', test: () => this.testVideoQualityFixes() },
+      { name: 'Script Substance Gate, Local Writer & Network Hardening', test: () => this.testScriptSubstanceAndNetwork() },
       { name: 'News Feeds, Rate Limits, Grounding & Own-Voice TTS', test: () => this.testNewsAndFreeTierStack() },
       { name: 'URL/GitHub Ingest & Multi-Platform Export Pack', test: () => this.testSourceIngestAndExportPack() },
       { name: 'MCP Server Protocol & Tools', test: () => this.testMCPServer() },
@@ -4438,6 +4439,153 @@ class SystemTest {
     } finally {
       await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
     }
+  }
+
+  async testScriptSubstanceAndNetwork() {
+    const assert = require('assert');
+    const { analyzeSubstance } = require('./utils/script-quality');
+    const { ScriptWriterAgent } = require('./agents/script-writer-agent');
+    const { YouTubeAutomationAgent } = require('./index');
+    const { describeNetworkError, isNetworkError, createLimiter, limitedFetch, networkHints } = require('./utils/network');
+    const savedEnv = { ...process.env };
+    const sentence = i => `In ${1969 + i}, NASA engineers measured ${i + 3} kilometres of lunar regolith near the Apollo ${11 + (i % 6)} landing site.`;
+    const rich = count => Array.from({ length: count }, (_, i) => sentence(i));
+    const goodParsed = {
+      title: 'Why the Moon still hides water',
+      hook: 'Billions of tonnes of ice may sit in permanent darkness on the Moon.',
+      introduction: rich(3).join(' '),
+      sections: [1, 2, 3].map(n => ({ title: `Part ${n}`, content: rich(6) })),
+      conclusion: { recap: rich(2), finalThought: 'Would Artemis astronauts drink it?' }
+    };
+    const thinParsed = {
+      title: 'Moon water',
+      hook: 'Moon water is interesting.',
+      introduction: 'In this section we will discuss moon water.',
+      sections: [{ title: 'Overview', content: ['This section covers moon water.'] }, { title: 'Details', content: ['Details'] }]
+    };
+    try {
+      // 1) Substance analysis flags template filler and passes real narration.
+      const writer = new ScriptWriterAgent({ saveScript: async () => {} }, {});
+      const strategy = { topic: 'Moon water', contentType: 'Explainer', requestedLength: '2-3 minutes', keywords: [] };
+      const template = writer.templates.explainer;
+      const thin = analyzeSubstance(writer.buildAIScript(thinParsed, strategy, template), { length: '8-12 minutes' });
+      assert.strictEqual(thin.passed, false);
+      assert.ok(thin.stats.bannedPhrases.includes('this section covers'));
+      assert.ok(thin.stats.thinSections.length >= 1);
+      const good = analyzeSubstance(writer.buildAIScript(goodParsed, strategy, template), { length: '2-3 minutes' });
+      assert.strictEqual(good.passed, true, good.issues.join(' '));
+      assert.ok(good.score > thin.score);
+
+      // 2) Thin first draft -> one rewrite with research facts; source recorded.
+      const prompts = [];
+      writer.aiTextService = {
+        isAvailable: () => true,
+        providerName: 'Google Gemini',
+        lastGrounding: null,
+        lastSource: null,
+        async generateText(prompt) {
+          prompts.push(prompt);
+          this.lastSource = { provider: 'Google Gemini', model: 'gemini-test', local: false };
+          return JSON.stringify(prompts.length === 1 ? thinParsed : goodParsed);
+        }
+      };
+      const rewritten = await writer.generateScriptWithAI({ ...strategy, researchSources: [{ title: 'LRO', url: 'https://nasa.gov/lro', keyPoints: ['LRO found hydrogen near the south pole'] }] }, template);
+      assert.strictEqual(prompts.length, 2);
+      assert.ok(prompts[1].includes('LRO found hydrogen near the south pole'), 'research facts not injected into the rewrite');
+      assert.strictEqual(rewritten.metadata.substance.passed, true);
+      assert.deepStrictEqual(rewritten.metadata.scriptSource, { provider: 'Google Gemini', model: 'gemini-test', local: false });
+
+      // 3) Cloud writer down -> chunked local Ollama script (outline + per-section).
+      const localPrompts = [];
+      writer.aiTextService = {
+        isAvailable: () => true,
+        providerName: 'Google Gemini',
+        lastSource: null,
+        generateText: async () => { throw new Error('503 UNAVAILABLE'); },
+        hasLocalWriter: async () => true,
+        async generateLocalText(prompt) {
+          localPrompts.push(prompt);
+          this.lastSource = { provider: 'Ollama (local)', model: 'qwen3:8b', local: true };
+          if (localPrompts.length === 1) {
+            return `<think>plan</think>${JSON.stringify({ ...goodParsed, sections: [{ title: 'Ice', focus: 'craters' }, { title: 'Mining', focus: 'Artemis' }, { title: 'Future', focus: 'bases' }] })}`;
+          }
+          return `${rich(4).join(' ')}\n\n${rich(4).slice(1).join(' ')}`;
+        }
+      };
+      const local = await writer.generateScriptWithAI(strategy, template);
+      assert.ok(local, 'local chunked script missing');
+      assert.strictEqual(local.metadata.scriptSource.model, 'qwen3:8b');
+      assert.strictEqual(local.mainContent.sections.length, 3);
+      assert.strictEqual(localPrompts.length, 4);
+      assert.strictEqual(local.metadata.substance.passed, true, local.metadata.substance.issues.join(' '));
+
+      // 4) Template scripts never render by default, for manual runs too.
+      const makePipeline = scriptResult => {
+        const pipeline = new YouTubeAutomationAgent();
+        let produced = 0;
+        pipeline.db = {
+          getChannelProfile: async () => ({}), saveProductionData: async data => data.id, saveProductionSnapshot: async () => {},
+          getSetting: async () => 'true', saveContentReview: async () => {}, updateProductionStatus: async () => {}
+        };
+        pipeline.provenance = { initialize: async () => ({ sources: [], claims: [], status: 'not_required' }) };
+        pipeline.operator = { runQualityChecks: async () => ({ passed: true, score: 100, checks: [], blockingFailures: [] }), notify: async () => {} };
+        pipeline.preparePackagingExperiment = async () => null;
+        pipeline.agents = {
+          strategy: { generateContentStrategy: async () => ({ topic: 'Moon water', angle: 'x' }) },
+          scriptWriter: {
+            aiTextService: { lastError: { message: 'fetch failed (ENOTFOUND generativelanguage.googleapis.com)', network: true }, localFallbackHint: () => 'start Ollama' },
+            generateScript: async () => scriptResult
+          },
+          thumbnailDesigner: { generateThumbnail: async () => ({ path: 'thumbnail.png' }) },
+          seoOptimizer: { optimize: async script => ({ title: script.title, description: 'd', tags: ['t'] }) },
+          production: { processContent: async input => { produced += 1; return { id: 'p1', status: 'ready', ...input, assets: {}, timeline: {}, scheduledPublishTime: new Date(Date.now() + 86400000).toISOString(), priority: 50 }; } },
+          publishing: { scheduleContent: async () => null }
+        };
+        return { pipeline, produced: () => produced };
+      };
+      delete process.env.ALLOW_TEMPLATE_SCRIPTS;
+      delete process.env.AUTOMATION_ALLOW_TEMPLATE_CONTENT;
+      process.env.DEEP_RESEARCH = 'false';
+      const templated = { title: 'Moon water: The Complete Guide', fullScript: 'This section covers moon water.', metadata: { generationSource: 'template' } };
+      const blocked = makePipeline(templated);
+      await assert.rejects(blocked.pipeline.generateContent(null, null, 'short', { source: 'manual' }), error => error.code === 'NETWORK_UNAVAILABLE' && /Resume/.test(error.message) && /ENOTFOUND/.test(error.message));
+      assert.strictEqual(blocked.produced(), 0, 'template script reached production');
+      const thinRun = makePipeline({ title: 'Moon', fullScript: 'x', metadata: { generationSource: 'ai', substance: { passed: false, score: 20, issues: ['Too short'] } } });
+      await assert.rejects(thinRun.pipeline.generateContent(null, null, 'short', { source: 'manual' }), error => error.code === 'SCRIPT_TOO_THIN');
+      process.env.ALLOW_TEMPLATE_SCRIPTS = 'true';
+      const allowed = makePipeline(templated);
+      await allowed.pipeline.generateContent(null, null, 'short', { source: 'manual' });
+      assert.strictEqual(allowed.produced(), 1);
+
+      // 5) Network errors are explained, limited and retried.
+      const cause = Object.assign(new Error('getaddrinfo ENOTFOUND pixabay.com'), { code: 'ENOTFOUND', hostname: 'pixabay.com' });
+      const fetchError = new TypeError('fetch failed', { cause });
+      assert.ok(isNetworkError(fetchError));
+      assert.match(describeNetworkError(fetchError), /fetch failed \(ENOTFOUND pixabay\.com\)/);
+      assert.ok(!isNetworkError(new Error('Pixabay photo search failed (400)')));
+      let active = 0;
+      let peak = 0;
+      let resets = 0;
+      const fakeFetch = async url => {
+        active += 1;
+        peak = Math.max(peak, active);
+        await new Promise(resolve => setTimeout(resolve, 5));
+        active -= 1;
+        if (url === 'flaky' && resets++ < 1) throw new TypeError('fetch failed', { cause: { code: 'ECONNRESET' } });
+        return { ok: true, status: 200 };
+      };
+      const limited = limitedFetch(fakeFetch, { limiter: createLimiter(3), baseDelayMs: 1 });
+      const responses = await Promise.all([...Array.from({ length: 9 }, (_, i) => limited(`u${i}`)), limited('flaky')]);
+      assert.ok(responses.every(response => response.ok));
+      assert.ok(peak <= 3, `peak concurrency ${peak}`);
+      assert.strictEqual(resets, 2, 'connection reset was not retried');
+      const hints = networkHints([{ host: 'pixabay.com', dns: true, https: false, addresses: ['1.2.3.4'], error: 'fetch failed (SELF_SIGNED_CERT_IN_CHAIN)' }], {});
+      assert.ok(hints.some(hint => /HTTPS_PROXY/.test(hint)) && hints.some(hint => /NODE_EXTRA_CA_CERTS/.test(hint)));
+    } finally {
+      for (const key of Object.keys(process.env)) if (!(key in savedEnv)) delete process.env[key];
+      Object.assign(process.env, savedEnv);
+    }
+    this.logger.info('Script substance, local writer and network hardening test completed successfully');
   }
 
   async testVideoQualityFixes() {

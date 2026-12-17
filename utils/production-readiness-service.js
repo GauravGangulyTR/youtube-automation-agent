@@ -7,6 +7,7 @@ const { checkFFmpeg, runFFmpeg } = require('./ffmpeg');
 const { validateYouTubeMetadata } = require('./youtube-metadata-validator');
 const { Logger } = require('./logger');
 const { MediaGenerationService } = require('./media-generation-service');
+const { runNetworkDoctor } = require('./network');
 
 const STALE_AFTER_MS = 24 * 60 * 60 * 1000;
 
@@ -16,6 +17,8 @@ class ProductionReadinessService {
     this.credentialManager = credentialManager;
     this.logger = options.logger || new Logger('ProductionReadiness');
     this.probes = options.probes || {};
+    // Injected probe sets (tests) skip the live network check unless they provide one.
+    this.runNetworkCheck = Boolean(this.probes.network || !options.probes);
     this.now = options.now || (() => new Date());
     this.activeRun = null;
   }
@@ -70,6 +73,9 @@ class ProductionReadinessService {
     const checks = [];
 
     try {
+      if (this.runNetworkCheck) {
+        checks.push(await this.executeCheck('network', 'Internet & DNS (Gemini, NASA, Pixabay, Pexels, YouTube)', false, () => this.probeNetwork()));
+      }
       checks.push(await this.executeCheck('text_provider', 'AI text provider', true, () => this.probeText()));
       checks.push(await this.executeCheck('image_provider', 'Image provider', false, () => this.probeImage(tempDir, Boolean(options.includePaidMedia))));
       checks.push(await this.executeCheck('video_provider', 'AI video provider', true, () => this.probeVideoProvider(tempDir, Boolean(options.includePaidVideo))));
@@ -278,8 +284,23 @@ class ProductionReadinessService {
       .slice(0, 500);
   }
 
+  async probeNetwork() {
+    if (this.probes.network) return this.probes.network();
+    const report = await runNetworkDoctor();
+    const failed = report.results.filter(item => !item.dns || !item.https);
+    return {
+      status: failed.length ? 'warning' : 'passed',
+      message: failed.length
+        ? `Unreachable: ${failed.map(item => `${item.host} (${item.error || 'no response'})`).join('; ')}`
+        : `All ${report.results.length} services reachable over DNS + HTTPS.`,
+      remediation: failed.length ? report.hints.join(' ') : null,
+      details: { results: report.results, settings: report.settings }
+    };
+  }
+
   remediationFor(id) {
     const messages = {
+      network: 'Run npm run doctor:network for DNS/proxy/IPv6 hints.',
       text_provider: 'Run npm run walkthrough, verify the selected model, and confirm provider credits or quota.',
       image_provider: 'Verify paid image access or rely on the built-in gradient visual fallback.',
       video_provider: 'Configure the selected provider credentials, choose local slideshow, or rerun with the paid video probe enabled.',

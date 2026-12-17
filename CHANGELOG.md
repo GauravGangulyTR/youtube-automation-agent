@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Template scripts are never rendered by default for any source: if Gemini, fallback models and Ollama all fail, the job stops at the script stage ("AI writer unavailable") and stays resumable (`ALLOW_TEMPLATE_SCRIPTS`, alias `AUTOMATION_ALLOW_TEMPLATE_CONTENT`)
+- Script substance check (words per minute, fact ratio, banned filler phrases, heading-only sections) with one research-injected rewrite and chunked per-section Ollama writing; failing scripts stop before rendering (`SCRIPT_MIN_WORDS_PER_MINUTE`, `SCRIPT_MIN_FACT_RATIO`). The review modal shows the script source and substance score
+- Network hardening: errors show the underlying cause (`ENOTFOUND host`, `ECONNRESET`, certificate errors), `npm run doctor:network` and a dashboard "Internet & DNS" check, proxy support (`HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY`), `NODE_DNS_IPV4_FIRST`, `NODE_AUTO_SELECT_FAMILY`, limited/retried stock and NASA requests (`STOCK_MAX_CONCURRENCY`), and jobs pause (resumable) when the network is down
+
 - Video quality pass: the outro/"subscribe" stock animations no longer appear at the start (hook text is no longer a stock query and end-screen footage is blocklisted); a pre-TTS normalizer expands dates, numbers, units, symbols and abbreviations (`TTS_NORMALIZE`); local TTS speed is capped (`TTS_MAX_SPEED`, default 1.05); narration no longer reads "Section N" headings or template recap bullets
 - Scene-matched visuals: one unique stock clip/photo per 3–7 s spoken beat chosen from the narration across Pixabay, Pexels and NASA, no reuse within a video, varied Ken Burns moves and stat lower-thirds (`VISUAL_BEATS`, `VISUAL_MIN_SHOT_SECONDS`, `VISUAL_MAX_SHOT_SECONDS`, `VISUAL_MAX_ASSETS`, `VISUAL_CLIP_RATIO`, `VISUAL_QUERY_AI`, `VISUAL_CALLOUTS`)
 - Deep research: every topic gets Wikipedia and web-search background sources, read through SSRF-safe ingest and cited in the description (`DEEP_RESEARCH`, `DEEP_RESEARCH_MAX_SOURCES`); scripts follow a documentary narrative, use AI-written intro/conclusion, mention the title at most once, and are rewritten once if repetitive (`SCRIPT_REPETITION_CHECK`, `SCRIPT_MAX_TOKENS`)

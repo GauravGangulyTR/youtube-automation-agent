@@ -136,6 +136,9 @@ class DailyAutomation {
 
       // Generate script
       const script = await this.agents.scriptWriter.generateScript(strategy);
+      if (script?.metadata?.generationSource === 'template' && !['ALLOW_TEMPLATE_SCRIPTS', 'AUTOMATION_ALLOW_TEMPLATE_CONTENT'].some(name => String(process.env[name] || '').toLowerCase() === 'true')) {
+        throw new Error('AI writer unavailable — skipped this run instead of rendering a template script');
+      }
       this.logger.info(`Generated script: ${script.title}`);
 
       // Generate thumbnail

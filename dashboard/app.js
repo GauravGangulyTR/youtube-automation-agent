@@ -1221,8 +1221,16 @@ async function openContent(productionId) {
     const experiment = data.packagingExperiment;
     const selectedTitleVariant = Number(data.selectedTitleVariant || 0);
     const selectedThumbnailVariant = Number(data.selectedThumbnailVariant || 0);
+    const scriptMeta = item.script?.metadata || {};
+    const scriptSource = scriptMeta.scriptSource
+      ? `${scriptMeta.scriptSource.provider}${scriptMeta.scriptSource.model ? ` · ${scriptMeta.scriptSource.model}` : ''}`
+      : scriptMeta.generationSource === 'template' ? 'Template' : scriptMeta.generationSource === 'ai' ? 'AI' : '';
+    const substance = scriptMeta.substance;
+    const scriptInfo = scriptSource || substance
+      ? `<div class="meta-line" title="${escapeHTML((substance?.issues || []).join(' '))}">Script: ${escapeHTML(scriptSource || 'unknown')}${substance ? ` · Substance ${Number(substance.score) || 0}/100 ${substance.passed ? '✓' : '× ' + escapeHTML((substance.issues || [])[0] || '')}` : ''}</div>`
+      : '';
     $('#content-detail').innerHTML = `
-      <div class="dialog-heading"><div><p class="eyebrow">CONTENT REVIEW</p><h2>${escapeHTML(title)}</h2><div class="meta-line">${statusChip(item.schedule?.status || item.review_status || item.status)} · Quality ${qualityScore(item.qualityChecks)}%</div></div><button type="button" class="close-button" data-close>×</button></div>
+      <div class="dialog-heading"><div><p class="eyebrow">CONTENT REVIEW</p><h2>${escapeHTML(title)}</h2><div class="meta-line">${statusChip(item.schedule?.status || item.review_status || item.status)} · Quality ${qualityScore(item.qualityChecks)}%</div>${scriptInfo}</div><button type="button" class="close-button" data-close>×</button></div>
       <form id="content-review-form" class="editor content-review-editor">
         <div class="content-layout">
           <div>

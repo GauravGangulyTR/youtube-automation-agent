@@ -2,6 +2,11 @@ const fs = require('fs').promises;
 const path = require('path');
 const crypto = require('crypto');
 const { Logger } = require('./logger');
+const { createLimiter, limitedFetch, describeNetworkError } = require('./network');
+
+// One shared queue for every stock/NASA request so bursts of per-beat searches
+// don't trip connection resets or provider rate limits.
+const STOCK_LIMITER = createLimiter(Math.max(1, Number(process.env.STOCK_MAX_CONCURRENCY) || 3));
 
 const STOP_WORDS = new Set([
   'the', 'and', 'for', 'with', 'that', 'this', 'from', 'into', 'about', 'your',
@@ -100,7 +105,11 @@ class StockBRollService {
     // NASA Image and Video Library needs no key. 'auto' uses it for space topics.
     this.nasaMode = String(options.nasaImages ?? process.env.NASA_IMAGES ?? 'auto').toLowerCase();
     this.cacheDir = options.cacheDir || path.join(__dirname, '..', 'data', 'stock-cache');
-    this.fetchImpl = options.fetchImpl || globalThis.fetch;
+    this.fetchImpl = limitedFetch(options.fetchImpl || globalThis.fetch, {
+      limiter: options.fetchImpl ? createLimiter(3) : STOCK_LIMITER,
+      retries: options.retries ?? 2,
+      baseDelayMs: options.retryDelayMs ?? (options.fetchImpl ? 5 : 800)
+    });
     this.logger = options.logger || new Logger('StockBRoll');
   }
 
@@ -275,7 +284,7 @@ class StockBRollService {
         if (results.length && !options.allProviders) return results;
         combined.push(...results);
       } catch (error) {
-        this.logger.warn(`${name} stock search failed: ${error.message}`);
+        this.logger.warn(`${name} stock search failed: ${describeNetworkError(error)}`);
       }
     }
     return combined;

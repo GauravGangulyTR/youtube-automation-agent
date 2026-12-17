@@ -1,6 +1,6 @@
 const { Logger } = require('../utils/logger');
 const { AITextService } = require('../utils/ai-text-service');
-const { analyzeRepetition } = require('../utils/script-quality');
+const { analyzeRepetition, analyzeSubstance, targetMinutes } = require('../utils/script-quality');
 
 class ScriptWriterAgent {
   constructor(db, credentials) {
@@ -84,9 +84,11 @@ class ScriptWriterAgent {
           strategy: strategy,
           generatedAt: new Date().toISOString(),
           version: '1.0',
-          generationSource: 'template'
+          generationSource: 'template',
+          scriptSource: { provider: 'Template', model: null, local: true }
         }
       };
+      script.metadata.substance = analyzeSubstance(script, { length: strategy.requestedLength || process.env.DEFAULT_VIDEO_LENGTH || '8-12 minutes' });
 
       // Format for readability
       script.fullScript = this.formatFullScript(script);
@@ -146,55 +148,158 @@ Narrative structure (this is a documentary-style narration, not a news bulletin)
 Avoid fabricated statistics, unsupported claims, and fake urgency. List every externally verifiable factual claim in claims. Use only exact URLs from Research sources; use an empty sourceUrls array when the supplied sources do not support a claim.
 Packaging: the title, thumbnailText, hook and the first 15 seconds of the first section must all make the SAME curiosity promise (curiosity-driven but honest, never misleading), and the script must clearly pay that promise off before the end.${this.aiTextService.searchGroundingEnabled ? '\nUse Google Search to check that facts are current as of today; prefer leaving out a claim over stating one you could not verify.' : ''}`;
 
+    const writeOptions = { maxTokens: Number(process.env.SCRIPT_MAX_TOKENS) || 4000, temperature: 0.7, grounding: true };
+    const substanceOptions = { length: strategy.requestedLength || process.env.DEFAULT_VIDEO_LENGTH || '8-12 minutes' };
+    const candidates = [];
+    const consider = (script, label) => {
+      if (!script) return null;
+      script.metadata.substance = analyzeSubstance(script, substanceOptions);
+      candidates.push(script);
+      this.logger.info(`Script substance (${label}): ${script.metadata.substance.score}/100${script.metadata.substance.passed ? '' : ` — ${script.metadata.substance.issues.join(' ')}`}`);
+      return script;
+    };
+
+    let draft = null;
     try {
-      const response = await this.aiTextService.generateText(prompt, {
-        maxTokens: Number(process.env.SCRIPT_MAX_TOKENS) || 4000,
-        temperature: 0.7,
-        grounding: true
-      });
+      const response = await this.aiTextService.generateText(prompt, writeOptions);
+      const source = this.aiTextService.lastSource || null;
       const groundingSources = this.aiTextService.lastGrounding?.sources || [];
       let parsed = this.parseAIJsonResponse(response);
       parsed = await this.fixRepetitiveScript(parsed, prompt);
-      const sections = this.normalizeAISections(parsed.sections, strategy);
-
-      if (!parsed.title || !parsed.hook || sections.length === 0) {
-        throw new Error('AI script response missing required fields');
-      }
-
-      this.logger.info(`Using AI script generation via ${this.aiTextService.providerName}`);
-      const thumbnailTexts = [parsed.thumbnailText, ...(Array.isArray(parsed.thumbnailTextAlternates) ? parsed.thumbnailTextAlternates : [])]
-        .map(text => String(text || '').replace(/\s+/g, ' ').trim().split(' ').slice(0, 5).join(' ').slice(0, 40))
-        .filter(Boolean)
-        .filter((text, index, list) => list.findIndex(other => other.toLowerCase() === text.toLowerCase()) === index)
-        .slice(0, 3);
-      return {
-        title: String(parsed.title).slice(0, 100),
-        ...(thumbnailTexts.length ? { thumbnailText: thumbnailTexts[0], thumbnailTexts } : {}),
-        hook: this.normalizeAIHook(parsed.hook),
-        introduction: this.normalizeAIIntroduction(parsed.introduction) || await this.generateIntroduction(strategy),
-        mainContent: {
-          sections,
-          totalDuration: this.calculateSectionsDuration(sections)
-        },
-        conclusion: this.normalizeAIConclusion(parsed.conclusion) || await this.generateConclusion(strategy),
-        callToAction: this.normalizeAICTA(parsed.cta, strategy),
-        duration: this.estimateDuration({ sections }),
-        tone: template.tone,
-        pacing: template.pacing,
-        keywords: strategy.keywords || [],
-        claims: this.normalizeAIClaims(parsed.claims, strategy.researchSources || []),
-        metadata: {
-          strategy,
-          generatedAt: new Date().toISOString(),
-          version: '1.0',
-          generationSource: 'ai',
-          ...(groundingSources.length ? { groundingSources } : {})
-        }
-      };
+      draft = consider(this.buildAIScript(parsed, strategy, template, source, groundingSources), 'first draft');
     } catch (error) {
-      this.logger.warn(`AI script generation failed; using template fallback: ${error.message}`);
+      this.logger.warn(`AI script generation failed: ${error.message}`);
+    }
+
+    if (draft && !draft.metadata.substance.passed) {
+      try {
+        const rewritePrompt = `${prompt}
+
+Your previous draft was REJECTED as too thin to publish:
+${draft.metadata.substance.issues.map(issue => `- ${issue}`).join('\n')}
+
+Facts you MUST use (explain each in plain spoken language, with the real numbers and names):
+${this.researchFactList(strategy.researchSources).join('\n') || '- Use well-established background science about the topic: real numbers, names of missions, scientists, places and measurements.'}
+
+Rewrite the full script into the same JSON shape. Every section needs at least 4 full spoken sentences that each teach something concrete (a number, a name, a mechanism or a consequence). Never describe the video ("this section covers", "let's explore", "we will discuss") — just tell the story.`;
+        const response = await this.aiTextService.generateText(rewritePrompt, { ...writeOptions, temperature: 0.8 });
+        const parsed = this.parseAIJsonResponse(response);
+        consider(this.buildAIScript(parsed, strategy, template, this.aiTextService.lastSource || draft.metadata.scriptSource, draft.metadata.groundingSources || []), 'substance rewrite');
+      } catch (error) {
+        this.logger.warn(`Substance rewrite failed: ${error.message}`);
+      }
+    }
+
+    // Small local models (Ollama qwen3:8b) write far better section by section.
+    if (!candidates.some(item => item.metadata.substance.passed)) {
+      const local = await this.generateChunkedLocalScript(strategy, template).catch(error => {
+        this.logger.warn(`Local chunked script generation failed: ${error.message}`);
+        return null;
+      });
+      consider(local, 'local chunked');
+    }
+
+    if (!candidates.length) return null;
+    const best = candidates.find(item => item.metadata.substance.passed)
+      || candidates.slice().sort((a, b) => b.metadata.substance.score - a.metadata.substance.score)[0];
+    const sourceLabel = best.metadata.scriptSource ? `${best.metadata.scriptSource.provider} ${best.metadata.scriptSource.model || ''}`.trim() : this.aiTextService.providerName;
+    this.logger.info(`Using AI script generation via ${sourceLabel}`);
+    return best;
+  }
+
+  researchFactList(sources = []) {
+    const facts = [];
+    for (const source of Array.isArray(sources) ? sources.slice(0, 8) : []) {
+      const label = source.publisher || source.title || source.url || 'source';
+      for (const point of (Array.isArray(source.keyPoints) ? source.keyPoints : []).slice(0, 6)) facts.push(`- ${String(point).slice(0, 300)} (${label})`);
+      if (source.summary) facts.push(`- ${String(source.summary).slice(0, 400)} (${label})`);
+      else if (source.excerpt) facts.push(`- ${String(source.excerpt).slice(0, 500)} (${label})`);
+    }
+    return facts.slice(0, 30);
+  }
+
+  buildAIScript(parsed, strategy, template, source, groundingSources = []) {
+    const sections = this.normalizeAISections(parsed?.sections, strategy);
+    if (!parsed?.title || !parsed?.hook || sections.length === 0) {
+      throw new Error('AI script response missing required fields');
+    }
+    const thumbnailTexts = [parsed.thumbnailText, ...(Array.isArray(parsed.thumbnailTextAlternates) ? parsed.thumbnailTextAlternates : [])]
+      .map(text => String(text || '').replace(/\s+/g, ' ').trim().split(' ').slice(0, 5).join(' ').slice(0, 40))
+      .filter(Boolean)
+      .filter((text, index, list) => list.findIndex(other => other.toLowerCase() === text.toLowerCase()) === index)
+      .slice(0, 3);
+    const introduction = this.normalizeAIIntroduction(parsed.introduction);
+    const conclusion = this.normalizeAIConclusion(parsed.conclusion);
+    return {
+      title: String(parsed.title).slice(0, 100),
+      ...(thumbnailTexts.length ? { thumbnailText: thumbnailTexts[0], thumbnailTexts } : {}),
+      hook: this.normalizeAIHook(parsed.hook),
+      // Never pad AI scripts with template filler: missing intro/outro stay empty.
+      introduction: introduction || { greeting: '', topicIntro: '', valueProposition: '', credibility: '', duration: '0:05-0:30', source: 'ai' },
+      mainContent: {
+        sections,
+        totalDuration: this.calculateSectionsDuration(sections)
+      },
+      conclusion: conclusion || { type: 'conclusion', title: 'Wrapping Up', recap: [], finalThought: '', duration: '30 seconds', source: 'ai' },
+      callToAction: this.normalizeAICTA(parsed.cta, strategy),
+      duration: this.estimateDuration({ sections }),
+      tone: template.tone,
+      pacing: template.pacing,
+      keywords: strategy.keywords || [],
+      claims: this.normalizeAIClaims(parsed.claims, strategy.researchSources || []),
+      metadata: {
+        strategy,
+        generatedAt: new Date().toISOString(),
+        version: '1.0',
+        generationSource: 'ai',
+        scriptSource: source || { provider: this.aiTextService.providerName, model: this.aiTextService.model || null, local: Boolean(this.aiTextService.isLocalProvider) },
+        ...(groundingSources.length ? { groundingSources } : {})
+      }
+    };
+  }
+
+  // Outline first, then one short prompt per section: fits 8B local models.
+  async generateChunkedLocalScript(strategy, template) {
+    const service = this.aiTextService;
+    if (typeof service.generateLocalText !== 'function') return null;
+    if (typeof service.hasLocalWriter === 'function' && !(await service.hasLocalWriter())) {
+      this.logger.warn('No local Ollama model available for the script fallback');
       return null;
     }
+    const facts = this.researchFactList(strategy.researchSources).join('\n');
+    const minutes = targetMinutes(strategy.requestedLength || process.env.DEFAULT_VIDEO_LENGTH || '8-12 minutes') || 8;
+    const sectionCount = Math.max(3, Math.min(8, Math.round(minutes / 1.5)));
+    const wordsPerSection = Math.max(120, Math.round((minutes * 140) / (sectionCount + 1)));
+    this.logger.info(`Writing script section by section with the local model (${sectionCount} sections)`);
+    const outlineText = await service.generateLocalText(`Plan a documentary-style YouTube narration about: ${strategy.topic}
+Angle: ${strategy.angle || 'explain it clearly'}
+Facts available:
+${facts || '- (use well-established science)'}
+
+Return ONLY JSON: {"title":"honest curiosity title under 90 chars","thumbnailText":"2-4 words","hook":"one gripping opening sentence","introduction":"3 spoken sentences of context","sections":[{"title":"short heading","focus":"the specific facts/question this part explains"}],"conclusion":{"recap":["2 sentences that pay off the hook"],"finalThought":"one open question"},"cta":"short call to action"}
+Use exactly ${sectionCount} sections following: context, how/why it works, surprising facts, implications, open questions, payoff.`, { maxTokens: 1500, temperature: 0.6 });
+    const outline = this.parseAIJsonResponse(outlineText);
+    const plan = (Array.isArray(outline?.sections) ? outline.sections : []).slice(0, sectionCount);
+    if (!outline?.title || !plan.length) throw new Error('local outline missing title or sections');
+    const sections = [];
+    for (const [index, section] of plan.entries()) {
+      const previous = sections.map(item => item.title).join('; ');
+      const text = await service.generateLocalText(`You are narrating part ${index + 1} of ${plan.length} of a documentary video "${outline.title}".
+This part: "${section.title}" — ${section.focus || ''}
+Already covered (do NOT repeat): ${previous || 'only the introduction'}
+Facts you can use:
+${facts || '- (use well-established science)'}
+
+Write about ${wordsPerSection} words of spoken narration as plain paragraphs (no headings, no lists, no JSON). Use concrete numbers, names and mechanisms. Never say "this section", "let's explore" or "we will discuss"; never mention the video itself.`, { maxTokens: Math.round(wordsPerSection * 2.2), temperature: 0.7 });
+      const paragraphs = String(text || '')
+        .replace(/^#+.*$/gm, '')
+        .split(/\n\s*\n/)
+        .map(item => item.replace(/\s+/g, ' ').trim())
+        .filter(item => item.split(' ').length >= 5);
+      if (paragraphs.length) sections.push({ title: section.title, content: paragraphs, duration: Math.round(wordsPerSection / 2.4) });
+    }
+    if (!sections.length) throw new Error('local model returned no narration');
+    return this.buildAIScript({ ...outline, sections }, strategy, template, service.lastSource || { provider: 'Ollama (local)', model: null, local: true });
   }
 
   parseAIJsonResponse(response) {

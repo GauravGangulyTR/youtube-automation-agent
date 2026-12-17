@@ -742,7 +742,7 @@ ollama pull qwen3:8b
 
 **Can the fallbacks charge you?** Not on a free key. A Google AI Studio key without billing enabled cannot be charged; when the free quota runs out it just returns `429`, and the agent moves on to the next fallback. Ollama runs on your laptop and is free.
 
-For scheduled and Autopilot runs, if every model fails, the job is **deferred** (marked failed with a clear reason) instead of producing a generic template video. Set `AUTOMATION_ALLOW_TEMPLATE_CONTENT=true` only if you want the old behaviour.
+For **every** run (manual, scheduled and Autopilot), if every model fails, the job stops at the script step with a clear reason instead of producing a generic template video. Fix the cause, then press **Resume**. Set `ALLOW_TEMPLATE_SCRIPTS=true` only for testing (see "No more template scripts" below).
 
 ### Step 8 — Video defaults are saved
 
@@ -772,7 +772,7 @@ npm run cleanup -- --apply    # deletes it
 # GEMINI_FALLBACK_MODEL=gemini-3.8-flash,gemini-3.5-flash-lite
 # OLLAMA_FALLBACK_MODEL=auto
 # OLLAMA_MAX_MODEL_GB=6.5
-# AUTOMATION_ALLOW_TEMPLATE_CONTENT=false
+# ALLOW_TEMPLATE_SCRIPTS=false
 # FFMPEG_TIMEOUT_MS=0
 
 # Captions, Shorts, thumbnails
@@ -815,6 +815,51 @@ After `git pull` and `npm ci`, restart the agent. Then generate a new video; old
 
 New optional settings (defaults are already good): `TTS_NORMALIZE`, `TTS_MAX_SPEED`, `VISUAL_BEATS`, `VISUAL_MIN_SHOT_SECONDS`, `VISUAL_MAX_SHOT_SECONDS`, `VISUAL_MAX_ASSETS`, `VISUAL_CLIP_RATIO`, `VISUAL_QUERY_AI`, `VISUAL_CALLOUTS`, `DEEP_RESEARCH`, `DEEP_RESEARCH_MAX_SOURCES`, `SCRIPT_MAX_TOKENS`, `SCRIPT_REPETITION_CHECK`, `SHORTS_CAPTION_MAX_CHARS`, `SHORTS_CAPTION_ALIGN`. See `.env.example`.
 
+### No more template scripts ("this section covers…")
+
+Older videos sometimes narrated lines like "This section covers…". That was the **template script**, used when Gemini failed. It is now off for every video:
+
+1. The writer tries Gemini, then the fallback Gemini models, then your local **Ollama** model.
+2. Ollama writes the script **section by section** (outline first, then each section), so even an 8B model such as `qwen3:8b` produces a full documentary script.
+3. Every script gets a **substance check** before anything is rendered:
+   - enough words for the target length (`SCRIPT_MIN_WORDS_PER_MINUTE`, default 100);
+   - enough concrete facts: numbers, dates and names (`SCRIPT_MIN_FACT_RATIO`, default 0.25);
+   - no filler like "this section covers", "in this section", "let's explore", "we will discuss";
+   - no heading-only sections.
+4. A failing script is rewritten once with the research facts added. If it still fails, the job stops with **"Script failed the substance check"** and nothing is rendered.
+5. If no AI writer works at all, the job stops with **"AI writer unavailable — Resume later or start Ollama"**. It keeps its progress; press **Resume** later.
+
+The review window shows where the script came from and its score, for example `Script: Google Gemini · gemini-4-hydrogen · Substance 86/100 ✓`.
+
+Keep Ollama ready as the backup:
+
+```powershell
+ollama pull qwen3:8b
+ollama serve      # or just start the Ollama app
+```
+
+`ALLOW_TEMPLATE_SCRIPTS=true` (old name `AUTOMATION_ALLOW_TEMPLATE_CONTENT`) brings back template scripts. Use it only for testing.
+
+### "fetch failed" errors and network checks
+
+Many "fetch failed" errors for Gemini, NASA and Pixabay at the same time mean a network or DNS problem, not quota. Logs now show the real reason, for example `fetch failed (ENOTFOUND pixabay.com)` or `(SELF_SIGNED_CERT_IN_CHAIN …)`.
+
+Check your connection:
+
+```powershell
+npm run doctor:network
+```
+
+It tests DNS and HTTPS for Gemini, NASA, Pixabay, Pexels and YouTube and prints hints. The same check appears in the dashboard **Checks** list as "Internet & DNS".
+
+What the agent does now:
+
+- **Pauses instead of guessing.** If the network is down while writing the script, the job stops with "Network unreachable — job paused". Run the doctor, fix the connection, then press **Resume**.
+- **Limits bursts.** At most 3 stock/NASA requests run at once (`STOCK_MAX_CONCURRENCY`), and `429`/`5xx`/connection resets are retried with backoff.
+- **Prefers working connections.** Node tries IPv4 and IPv6 together (`NODE_AUTO_SELECT_FAMILY=true`). If IPv6 is broken on your network, set `NODE_DNS_IPV4_FIRST=true`.
+- **Supports proxies.** Set `HTTPS_PROXY` / `HTTP_PROXY` (and `NO_PROXY=localhost,127.0.0.1`) if your network needs a proxy. Run `npm ci` after updating so the proxy helper is installed.
+- **Corporate HTTPS inspection.** `SELF_SIGNED_CERT_IN_CHAIN` means a work network or antivirus is intercepting HTTPS. Use your personal network, or point `NODE_EXTRA_CA_CERTS` at your company's root certificate (`.pem`).
+
 ## 20. Troubleshooting
 
 | Problem | Fix |
@@ -836,6 +881,13 @@ New optional settings (defaults are already good): `TTS_NORMALIZE`, `TTS_MAX_SPE
 | Same clips again and again / visuals don't match | Update; keep `VISUAL_BEATS=true`. Add both `PIXABAY_API_KEY` and `PEXELS_API_KEY` for a bigger pool. |
 | Script repeats the headline | Update; keep `DEEP_RESEARCH=true` and `SCRIPT_REPETITION_CHECK=true`. Look for "Deep research found…" in the log. |
 | Shorts voice too fast / captions off-screen or late | Update; remove any `LOCAL_TTS_SPEED` above 1.05, keep `SHORTS_CAPTION_ALIGN=true`, and lower `SHORTS_CAPTION_MAX_CHARS` to 16 if lines still feel wide. |
+| Narration says "this section covers…" / reads headings only | That was the old template script. Update; template scripts are now off. Keep Ollama running as a backup. |
+| "AI writer unavailable — Resume later or start Ollama" | Gemini quota or outage and no Ollama. Start Ollama (`ollama pull qwen3:8b`) or wait for the quota reset, then **Resume**. |
+| "Script failed the substance check" | The AI wrote too little real information twice. **Resume** to try again, or pick a topic with more source material. |
+| "Network unreachable — job paused" | Run `npm run doctor:network`, fix the connection, then **Resume**. |
+| `fetch failed (ENOTFOUND …)` / `getaddrinfo ENOTFOUND` | DNS can't find the site: check Wi-Fi, VPN or proxy. Try `NODE_DNS_IPV4_FIRST=true`, or change DNS to 1.1.1.1 / 8.8.8.8. |
+| `SELF_SIGNED_CERT_IN_CHAIN` / certificate errors | A work network or antivirus inspects HTTPS. Use a personal network or set `NODE_EXTRA_CA_CERTS`. |
+| Many `ECONNRESET` / `UND_ERR_CONNECT_TIMEOUT` during stock search | Lower `STOCK_MAX_CONCURRENCY` to 2; requests are retried automatically. |
 
 ## 21. Rules and good practice
 
